@@ -13,6 +13,15 @@
   <a href="https://github.com/still-soundscapes/still/wiki">Technical Wiki</a>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/iphone-veil-light.png" alt="Still on iPhone in Light Mode showing the Veil soundscape" width="244" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshots/iphone-cabin-dark.png" alt="Still on iPhone in Dark Mode showing the Cabin soundscape with a 30-minute sleep timer" width="244" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/ipad-canopy-light.png" alt="Still on iPad in landscape showing the Canopy soundscape in a two-column layout" width="504" />
+</p>
+
 ---
 
 ## Five Soundscapes

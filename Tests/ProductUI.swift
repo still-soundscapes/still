@@ -18,10 +18,12 @@ import Vision
 
         let cases: [(name: String, width: Double, height: Double, large: Bool, dark: Bool, scene: SoundScene, timer: Int)] = [
             ("375-veil-se-light", 375.0, 760.0, false, false, .veil, 0),
+            ("393-veil-light", 393.0, 752.0, false, false, .veil, 0),
             ("393-ember-dark", 393.0, 752.0, false, true, .ember, 15),
             ("393-cabin-dark", 393.0, 752.0, false, true, .cabin, 30),
             ("640-canopy-light", 640.0, 880.0, false, false, .canopy, 0),
             ("768-undertow-ipad-portrait", 768.0, 1024.0, false, false, .undertow, 0),
+            ("1024-canopy-ipad-landscape", 1024.0, 768.0, false, false, .canopy, 0),
             ("1024-cabin-ipad-landscape", 1024.0, 768.0, false, true, .cabin, 30),
             ("393-ember-large", 393.0, 1600.0, true, false, .ember, 30)
         ]
