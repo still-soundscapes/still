@@ -28,7 +28,7 @@ enum SoundSceneAppEnum: String, AppEnum {
 struct PlaySoundscapeIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Play Soundscape"
     static var description = IntentDescription(
-        "Start a 3D noisescape in Still, with optional sleep timer and head-tracking settings. Great for Sleep Focus, HomeKit automations, and Siri."
+        "Start a 3D soundscape in Still, with optional sleep timer and head-tracking settings. Great for Sleep Focus, HomeKit automations, and Siri."
     )
     static var openAppWhenRun: Bool = false
 

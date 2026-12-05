@@ -20,6 +20,6 @@ struct StillControlToggle: ControlWidget {
             }
         }
         .displayName("Still")
-        .description("Play or pause your active 3D noisescape.")
+        .description("Play or pause your active 3D soundscape.")
     }
 }

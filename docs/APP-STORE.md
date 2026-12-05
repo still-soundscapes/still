@@ -52,7 +52,7 @@ Ready-to-paste metadata and checklist for shipping **Still** as a **$0.99 Univer
 
 ---
 
-## 3. Archiving & Uploading to TestFlight (Xcode)
+## 3. Archiving & Uploading to App Store Connect (Xcode)
 1. Regenerate the spatial-enabled Xcode project:
    ```bash
    python3 generate_project.py --spatial-capabilities
@@ -60,4 +60,7 @@ Ready-to-paste metadata and checklist for shipping **Still** as a **$0.99 Univer
    ```
 2. Select the **Still** target → **Signing & Capabilities**: confirm your Team and Bundle Identifier (`com.stevenhay.still`).
 3. Select **Any iOS Device (arm64)** as the destination, then choose **Product → Archive**.
-4. In Organizer, click **Distribute App → App Store Connect → Upload**.
+4. In **Xcode → Window → Organizer**, select the archive and click **Distribute App → App Store Connect → Upload**.
+5. Upload the ready-sized App Store screenshots (`hasAlpha: no`):
+   - **iPhone 6.9" (`1320×2868`)**: `docs/appstore-screenshots/iphone-6.9/`
+   - **iPad 13" (`2064×2752`)**: `docs/appstore-screenshots/ipad-13/`

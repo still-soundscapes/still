@@ -17,7 +17,7 @@ struct ContentView: View {
     var body: some View {
         GeometryReader { geo in
             let isWide = geo.size.width >= 740 && !textSize.isAccessibilitySize
-            let compactHeroHeight: CGFloat = textSize.isAccessibilitySize ? 200 : (isWide ? 184 : min(156, max(124, geo.size.height * 0.19)))
+            let compactHeroHeight: CGFloat = textSize.isAccessibilitySize ? 200 : (isWide ? min(260, max(196, geo.size.height * 0.24)) : min(156, max(124, geo.size.height * 0.19)))
             ScrollView {
                 VStack(alignment: .leading, spacing: isWide ? 18 : 10) {
                     header
@@ -42,7 +42,7 @@ struct ContentView: View {
                 .padding(.horizontal, isWide ? 28 : 16)
                 .padding(.vertical, isWide ? 24 : 8)
                 .frame(maxWidth: isWide ? 920 : 500)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, minHeight: isWide ? geo.size.height : 0, alignment: isWide ? .center : .top)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
@@ -122,7 +122,7 @@ struct ContentView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
             }
-            .frame(minHeight: artHeight)
+            .frame(minHeight: artHeight, maxHeight: textSize.isAccessibilitySize ? .infinity : artHeight)
             .clipped()
 
             ViewThatFits(in: .horizontal) {
