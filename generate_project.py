@@ -77,7 +77,7 @@ if has_widgets:
             'ENABLE_USER_SCRIPT_SANDBOXING':'YES',
             'DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym' if conf=='Release' else 'dwarf',
             'MARKETING_VERSION':'1.0',
-            'CURRENT_PROJECT_VERSION':'2',
+            'CURRENT_PROJECT_VERSION':'3',
         }
         wtext=' '.join(f'{k} = {q(v)};' for k,v in wsettings.items())
         wconfigs.append(obj('widgetconfig'+conf,f'isa = XCBuildConfiguration; buildSettings = {{ {wtext} }}; name = {conf};'))
@@ -94,7 +94,7 @@ resources=obj('resources',f'isa = PBXResourcesBuildPhase; buildActionMask = 2147
 
 configs=[];projconfigs=[]
 for conf in ('Debug','Release'):
-    settings={'PRODUCT_NAME':'Still','PRODUCT_BUNDLE_IDENTIFIER':'$(STILL_APP_BUNDLE_IDENTIFIER)','IPHONEOS_DEPLOYMENT_TARGET':'17.0','SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','TARGETED_DEVICE_FAMILY':'1,2','SWIFT_VERSION':'5.0','CLANG_CXX_LANGUAGE_STANDARD':'c++17','INFOPLIST_FILE':'iOS-Info.plist','ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','SWIFT_INCLUDE_PATHS':'$(SRCROOT)/Sources/NoiseDSP/include','HEADER_SEARCH_PATHS':'"$(SRCROOT)/Sources/NoiseDSP/include"','GCC_C_LANGUAGE_STANDARD':'c11','CODE_SIGN_STYLE':'Automatic','CODE_SIGN_ENTITLEMENTS':'Still.entitlements' if spatial else '', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'$(inherited) STILL_SPATIAL_CAPABILITIES' if spatial else '$(inherited)','SWIFT_OPTIMIZATION_LEVEL':'-O' if conf=='Release' else '-Onone','GCC_OPTIMIZATION_LEVEL':'3' if conf=='Release' else '0','ENABLE_USER_SCRIPT_SANDBOXING':'YES','DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym' if conf=='Release' else 'dwarf','MARKETING_VERSION':'1.0','CURRENT_PROJECT_VERSION':'2'}
+    settings={'PRODUCT_NAME':'Still','PRODUCT_BUNDLE_IDENTIFIER':'$(STILL_APP_BUNDLE_IDENTIFIER)','IPHONEOS_DEPLOYMENT_TARGET':'17.0','SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','TARGETED_DEVICE_FAMILY':'1,2','SWIFT_VERSION':'5.0','CLANG_CXX_LANGUAGE_STANDARD':'c++17','INFOPLIST_FILE':'iOS-Info.plist','ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','SWIFT_INCLUDE_PATHS':'$(SRCROOT)/Sources/NoiseDSP/include','HEADER_SEARCH_PATHS':'"$(SRCROOT)/Sources/NoiseDSP/include"','GCC_C_LANGUAGE_STANDARD':'c11','CODE_SIGN_STYLE':'Automatic','CODE_SIGN_ENTITLEMENTS':'Still.entitlements' if spatial else '', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'$(inherited) STILL_SPATIAL_CAPABILITIES' if spatial else '$(inherited)','SWIFT_OPTIMIZATION_LEVEL':'-O' if conf=='Release' else '-Onone','GCC_OPTIMIZATION_LEVEL':'3' if conf=='Release' else '0','ENABLE_USER_SCRIPT_SANDBOXING':'YES','DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym' if conf=='Release' else 'dwarf','MARKETING_VERSION':'1.0','CURRENT_PROJECT_VERSION':'3'}
     text=' '.join(f'{k} = {q(v)};' for k,v in settings.items())
     configs.append(obj('target'+conf,f'isa = XCBuildConfiguration; buildSettings = {{ {text} }}; name = {conf};'))
     projconfigs.append(obj('project'+conf,f'isa = XCBuildConfiguration; buildSettings = {{ CLANG_ENABLE_MODULES = YES; STILL_APP_BUNDLE_IDENTIFIER = "local.still.noise"; }}; name = {conf};'))
