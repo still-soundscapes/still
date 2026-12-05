@@ -1,0 +1,19 @@
+# Build outputs & generated Xcode project (regenerate via python3 generate_project.py)
+.build/
+.cache/
+.test-build/
+build/
+Still.xcodeproj/
+*.xcuserstate
+xcuserdata/
+.DS_Store
+
+# Signing & provisioning artifacts (never commit)
+*.provisionprofile
+*.mobileprovision
+*.p12
+*.cer
+
+# Legacy research/diagnostic files excluded from public release
+Assets/FireSamples/
+Sources/SDT/
