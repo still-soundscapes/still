@@ -7,11 +7,11 @@ enum SoundSceneAppEnum: String, AppEnum {
     static var typeDisplayRepresentation: TypeDisplayRepresentation = "Soundscape"
 
     static var caseDisplayRepresentations: [SoundSceneAppEnum: DisplayRepresentation] = [
-        .veil: DisplayRepresentation(title: "Veil", subtitle: "Dissolving 3D noise"),
-        .cabin: DisplayRepresentation(title: "Cabin", subtitle: "Room & soft rain"),
-        .ember: DisplayRepresentation(title: "Ember", subtitle: "Moving hearth glow"),
-        .canopy: DisplayRepresentation(title: "Canopy", subtitle: "Wind through trees"),
-        .undertow: DisplayRepresentation(title: "Undertow", subtitle: "Slow swells & mist")
+        .veil: DisplayRepresentation(title: "Veil", subtitle: "Soft drifting noise"),
+        .cabin: DisplayRepresentation(title: "Cabin", subtitle: "Rain on a quiet roof"),
+        .ember: DisplayRepresentation(title: "Ember", subtitle: "Warm hearth glow"),
+        .canopy: DisplayRepresentation(title: "Canopy", subtitle: "Wind in the trees"),
+        .undertow: DisplayRepresentation(title: "Undertow", subtitle: "Ocean swells & mist")
     ]
 
     var soundScene: SoundScene {

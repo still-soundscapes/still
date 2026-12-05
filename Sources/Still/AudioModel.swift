@@ -114,10 +114,10 @@ private final class LifecycleHandles {
 
     var countdown: String {
         if remaining < 0 {
-            return "Keep listening, as long as you like"
+            return "Playing until you pause"
         }
-        let label = playing ? "remaining" : "timer"
-        return String(format: "%d:%02d %@ · gentle fade", Int(remaining) / 60, Int(remaining) % 60, label)
+        let label = playing ? "left" : "timer"
+        return String(format: "%d:%02d %@ · fades out", Int(remaining) / 60, Int(remaining) % 60, label)
     }
 
     var supportsHeadTracking: Bool {
@@ -350,7 +350,7 @@ private final class LifecycleHandles {
             playing = false
             send()
             syncTimers()
-            self.error = "Playback couldn’t start: \(error.localizedDescription)"
+            self.error = "Check your headphones or output device, then press Play again."
         }
     }
 
@@ -760,7 +760,7 @@ private final class LifecycleHandles {
         playing = false
         tearDown()
         updateNowPlaying()
-        error = "Audio services restarted. Press play to continue."
+        error = "Audio restarted on your device. Press Play to continue."
     }
 
     #if os(iOS)

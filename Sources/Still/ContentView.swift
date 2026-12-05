@@ -59,7 +59,7 @@ struct ContentView: View {
             }
         }
         .alert(
-            "Audio needs attention",
+            "Audio couldn’t start",
             isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })
         ) {
             Button("OK") { model.error = nil }
@@ -78,7 +78,7 @@ struct ContentView: View {
                     .tracking(-0.4)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 12)
-                Text("A little space to breathe.")
+                Text("Some space for yourself.")
                     .font(.caption)
                     .foregroundStyle(surface.secondaryInk)
             }
@@ -87,7 +87,7 @@ struct ContentView: View {
                     .font(.system(.title, design: .serif).weight(.medium))
                     .tracking(-0.4)
                     .accessibilityAddTraits(.isHeader)
-                Text("A little space to breathe.")
+                Text("Some space for yourself.")
                     .font(.caption)
                     .foregroundStyle(surface.secondaryInk)
             }
@@ -184,18 +184,18 @@ struct ContentView: View {
                         .frame(width: 7, height: 7)
                         .accessibilityHidden(true)
                 }
-                Text(model.playing ? "A moment for you" : "Ready when you are")
+                Text(model.playing ? "Playing" : "Ready when you are")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(surface.ink)
             }
             if model.highVolumeCushionActive {
                 Button { model.releaseVolumeCushion() } label: {
-                    Text("Softened · device volume is high")
+                    Text("Started softly · volume is high")
                         .font(.caption)
                         .foregroundStyle(palette.accent)
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint("Lower volume with your device buttons, or tap to play at normal level.")
+                .accessibilityHint("Adjust volume with your device buttons, or tap to play at normal level.")
             } else if model.preferences.timer > 0 {
                 Text(model.countdown)
                     .font(.caption)

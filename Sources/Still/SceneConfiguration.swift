@@ -41,11 +41,11 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
 
     var detail: String {
         switch self {
-        case .veil: "Dissolving 3D noise"
-        case .cabin: "Room & soft rain"
-        case .ember: "Moving hearth glow"
-        case .canopy: "Wind through trees"
-        case .undertow: "Slow swells & mist"
+        case .veil: "Soft drifting noise"
+        case .cabin: "Rain on a quiet roof"
+        case .ember: "Warm hearth glow"
+        case .canopy: "Wind in the trees"
+        case .undertow: "Ocean swells & mist"
         }
     }
 
