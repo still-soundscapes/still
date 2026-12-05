@@ -114,10 +114,13 @@ private final class LifecycleHandles {
 
     var countdown: String {
         if remaining < 0 {
-            return "Playing until you pause"
+            return String(localized: "Playing until you pause")
         }
-        let label = playing ? "left" : "timer"
-        return String(format: "%d:%02d %@ · fades out", Int(remaining) / 60, Int(remaining) % 60, label)
+        let time = String(format: "%d:%02d", Int(remaining) / 60, Int(remaining) % 60)
+        if playing {
+            return String(localized: "\(time) left · fades out")
+        }
+        return String(localized: "\(time) timer · fades out")
     }
 
     var supportsHeadTracking: Bool {

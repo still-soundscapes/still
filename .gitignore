@@ -17,3 +17,6 @@ xcuserdata/
 # Legacy research/diagnostic files excluded from public release
 Assets/FireSamples/
 Sources/SDT/
+
+__pycache__/
+*.pyc

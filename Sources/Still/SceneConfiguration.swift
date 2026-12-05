@@ -31,21 +31,21 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
 
     var name: String {
         switch self {
-        case .veil: "Veil"
-        case .cabin: "Cabin"
-        case .ember: "Ember"
-        case .canopy: "Canopy"
-        case .undertow: "Undertow"
+        case .veil: String(localized: "Veil")
+        case .cabin: String(localized: "Cabin")
+        case .ember: String(localized: "Ember")
+        case .canopy: String(localized: "Canopy")
+        case .undertow: String(localized: "Undertow")
         }
     }
 
     var detail: String {
         switch self {
-        case .veil: "Soft drifting noise"
-        case .cabin: "Rain on a quiet roof"
-        case .ember: "Warm hearth glow"
-        case .canopy: "Wind in the trees"
-        case .undertow: "Ocean swells & mist"
+        case .veil: String(localized: "Soft drifting noise")
+        case .cabin: String(localized: "Rain on a quiet roof")
+        case .ember: String(localized: "Warm hearth glow")
+        case .canopy: String(localized: "Wind in the trees")
+        case .undertow: String(localized: "Ocean swells & mist")
         }
     }
 
@@ -63,38 +63,38 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .veil:
             ControlDescriptor(
-                label: "Shade",
-                lowLabel: "Deep",
-                highLabel: "Bright",
-                accessibilityHint: "Shifts the 3D noise cloud between deep warmth and airy brightness."
+                label: String(localized: "Shade"),
+                lowLabel: String(localized: "Deep"),
+                highLabel: String(localized: "Bright"),
+                accessibilityHint: String(localized: "Shifts the 3D noise cloud between deep warmth and airy brightness.")
             )
         case .cabin:
             ControlDescriptor(
-                label: "Weather",
-                lowLabel: "Calm",
-                highLabel: "Rain",
-                accessibilityHint: "Blends soft muffled rain on the roof overhead and distant weather outside."
+                label: String(localized: "Weather"),
+                lowLabel: String(localized: "Calm"),
+                highLabel: String(localized: "Rain"),
+                accessibilityHint: String(localized: "Blends soft muffled rain on the roof overhead and distant weather outside.")
             )
         case .ember:
             ControlDescriptor(
-                label: "Flicker",
-                lowLabel: "Steady",
-                highLabel: "Lively",
-                accessibilityHint: "Controls organic thermal convection and soft moving hearth drafts."
+                label: String(localized: "Flicker"),
+                lowLabel: String(localized: "Steady"),
+                highLabel: String(localized: "Lively"),
+                accessibilityHint: String(localized: "Controls organic thermal convection and soft moving hearth drafts.")
             )
         case .canopy:
             ControlDescriptor(
-                label: "Breeze",
-                lowLabel: "Calm",
-                highLabel: "Gusty",
-                accessibilityHint: "Scales wind gust swells and counter-rotating 3D drift speed."
+                label: String(localized: "Breeze"),
+                lowLabel: String(localized: "Calm"),
+                highLabel: String(localized: "Gusty"),
+                accessibilityHint: String(localized: "Scales wind gust swells and counter-rotating 3D drift speed.")
             )
         case .undertow:
             ControlDescriptor(
-                label: "Swell",
-                lowLabel: "Calm",
-                highLabel: "Rolling",
-                accessibilityHint: "Blends from a deep calm ocean bed into slow rolling swells."
+                label: String(localized: "Swell"),
+                lowLabel: String(localized: "Calm"),
+                highLabel: String(localized: "Rolling"),
+                accessibilityHint: String(localized: "Blends from a deep calm ocean bed into slow rolling swells.")
             )
         }
     }
@@ -103,38 +103,38 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .veil:
             ControlDescriptor(
-                label: "Drift",
-                lowLabel: "Still",
-                highLabel: "Swirl",
-                accessibilityHint: "Controls how freely the frequency layers glide around and over you."
+                label: String(localized: "Drift"),
+                lowLabel: String(localized: "Still"),
+                highLabel: String(localized: "Swirl"),
+                accessibilityHint: String(localized: "Controls how freely the frequency layers glide around and over you.")
             )
         case .cabin:
             ControlDescriptor(
-                label: "Room",
-                lowLabel: "Open",
-                highLabel: "Cozy",
-                accessibilityHint: "Draws the virtual room closer and slightly warmer."
+                label: String(localized: "Room"),
+                lowLabel: String(localized: "Open"),
+                highLabel: String(localized: "Cozy"),
+                accessibilityHint: String(localized: "Draws the virtual room closer and slightly warmer.")
             )
         case .ember:
             ControlDescriptor(
-                label: "Warmth",
-                lowLabel: "Muffled",
-                highLabel: "Warm",
-                accessibilityHint: "Opens the moving hearth glow from muffled embers to rich warmth."
+                label: String(localized: "Warmth"),
+                lowLabel: String(localized: "Muffled"),
+                highLabel: String(localized: "Warm"),
+                accessibilityHint: String(localized: "Opens the moving hearth glow from muffled embers to rich warmth.")
             )
         case .canopy:
             ControlDescriptor(
-                label: "Leaves",
-                lowLabel: "Hushed",
-                highLabel: "Airy",
-                accessibilityHint: "Blends in the overhead rustling leaf canopy."
+                label: String(localized: "Leaves"),
+                lowLabel: String(localized: "Hushed"),
+                highLabel: String(localized: "Airy"),
+                accessibilityHint: String(localized: "Blends in the overhead rustling leaf canopy.")
             )
         case .undertow:
             ControlDescriptor(
-                label: "Spray",
-                lowLabel: "Deep",
-                highLabel: "Mist",
-                accessibilityHint: "Blends soft receding mist washing past behind each wave crest."
+                label: String(localized: "Spray"),
+                lowLabel: String(localized: "Deep"),
+                highLabel: String(localized: "Mist"),
+                accessibilityHint: String(localized: "Blends soft receding mist washing past behind each wave crest.")
             )
         }
     }

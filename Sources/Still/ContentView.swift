@@ -73,7 +73,7 @@ struct ContentView: View {
     private var header: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text("still")
+                Text(verbatim: "still")
                     .font(.system(.title, design: .serif).weight(.medium))
                     .tracking(-0.4)
                     .accessibilityAddTraits(.isHeader)
@@ -83,7 +83,7 @@ struct ContentView: View {
                     .foregroundStyle(surface.secondaryInk)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text("still")
+                Text(verbatim: "still")
                     .font(.system(.title, design: .serif).weight(.medium))
                     .tracking(-0.4)
                     .accessibilityAddTraits(.isHeader)
@@ -152,6 +152,7 @@ struct ContentView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(surface.card)
         }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -163,7 +164,7 @@ struct ContentView: View {
 
     private var playButton: some View {
         Button { model.toggle() } label: {
-            Label(model.playing ? "Pause" : "Play", systemImage: model.playing ? "pause.fill" : "play.fill")
+            Label(model.playing ? String(localized: "Pause") : String(localized: "Play"), systemImage: model.playing ? "pause.fill" : "play.fill")
                 .font(.body.weight(.semibold))
                 .foregroundStyle(palette.accentInk)
                 .padding(.horizontal, 22)
@@ -171,7 +172,7 @@ struct ContentView: View {
                 .background(palette.accent, in: Capsule())
         }
         .buttonStyle(QuietPressStyle(scale: 0.97))
-        .accessibilityLabel(model.playing ? "Pause \(model.title)" : "Play \(model.title)")
+        .accessibilityLabel(model.playing ? String(localized: "Pause \(model.title)") : String(localized: "Play \(model.title)"))
         .keyboardShortcut(.space, modifiers: [])
     }
 
@@ -184,7 +185,7 @@ struct ContentView: View {
                         .frame(width: 7, height: 7)
                         .accessibilityHidden(true)
                 }
-                Text(model.playing ? "Playing" : "Ready when you are")
+                Text(model.playing ? String(localized: "Playing") : String(localized: "Ready when you are"))
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(surface.ink)
             }
@@ -347,9 +348,9 @@ struct ContentView: View {
     }
 
     private func compactTimerLabel(for minutes: Int) -> String {
-        if minutes == 0 { return "No timer" }
-        if minutes < 60 { return "\(minutes) min" }
-        return "\(minutes / 60) hr"
+        if minutes == 0 { return String(localized: "No timer") }
+        if minutes < 60 { return String(localized: "\(minutes) min") }
+        return String(localized: "\(minutes / 60) hr")
     }
 
     private var headTrackingToggle: some View {
@@ -369,10 +370,11 @@ struct ContentView: View {
     }
 
     private func timerLabel(for minutes: Int) -> String {
-        if minutes == 0 { return "Keep playing" }
-        if minutes < 60 { return "\(minutes) minutes" }
+        if minutes == 0 { return String(localized: "Keep playing") }
+        if minutes < 60 { return String(localized: "\(minutes) minutes") }
         let hours = minutes / 60
-        return "\(hours) \(hours == 1 ? "hour" : "hours")"
+        if hours == 1 { return String(localized: "1 hour") }
+        return String(localized: "\(hours) hours")
     }
 
     // MARK: - Native Inset Scene List (No Uneven Card Grid)
@@ -517,7 +519,7 @@ private struct TintedSlider: View {
             Slider(value: $value, in: 0...1)
                 .accessibilityLabel(label)
                 .accessibilityHint(hint)
-                .accessibilityValue("\(Int((min(1, max(0, value)) * 100).rounded())) percent")
+                .accessibilityValue(String(localized: "\(Int((min(1, max(0, value)) * 100).rounded())) percent"))
         }
     }
 }

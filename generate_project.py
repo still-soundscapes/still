@@ -28,6 +28,9 @@ for p in sorted((ROOT/'Sources').rglob('*')):
 privacy=obj('PrivacyInfo.xcprivacy','isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT;')
 files.append(privacy)
 privacyBuild=obj('build PrivacyInfo.xcprivacy',f'isa = PBXBuildFile; fileRef = {privacy};')
+strings=obj('Localizable.xcstrings','isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = SOURCE_ROOT;')
+files.append(strings)
+stringsBuild=obj('build Localizable.xcstrings',f'isa = PBXBuildFile; fileRef = {strings};')
 assets=obj('Assets.xcassets','isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = SOURCE_ROOT;')
 files.append(assets)
 assetsBuild=obj('build Assets.xcassets',f'isa = PBXBuildFile; fileRef = {assets};')
@@ -52,7 +55,8 @@ if has_widgets:
     product_refs.append(widget_product)
     widget_sources=obj('widget_sources',f'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = {arr(widget_builds)}; runOnlyForDeploymentPostprocessing = 0;')
     widget_frameworks=obj('widget_frameworks','isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;')
-    widget_resources=obj('widget_resources','isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;')
+    widget_strings_build=obj('wbuild_strings',f'isa = PBXBuildFile; fileRef = {strings};')
+    widget_resources=obj('widget_resources',f'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = {arr([widget_strings_build])}; runOnlyForDeploymentPostprocessing = 0;')
     wconfigs=[]
     for conf in ('Debug','Release'):
         wsettings={
@@ -73,7 +77,7 @@ if has_widgets:
             'ENABLE_USER_SCRIPT_SANDBOXING':'YES',
             'DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym' if conf=='Release' else 'dwarf',
             'MARKETING_VERSION':'1.0',
-            'CURRENT_PROJECT_VERSION':'1',
+            'CURRENT_PROJECT_VERSION':'2',
         }
         wtext=' '.join(f'{k} = {q(v)};' for k,v in wsettings.items())
         wconfigs.append(obj('widgetconfig'+conf,f'isa = XCBuildConfiguration; buildSettings = {{ {wtext} }}; name = {conf};'))
@@ -86,11 +90,11 @@ products=obj('products',f'isa = PBXGroup; children = {arr(product_refs)}; name =
 rootgroup=obj('group',f'isa = PBXGroup; children = {arr(files+[products])}; sourceTree = "<group>";')
 sources=obj('sources',f'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = {arr(builds)}; runOnlyForDeploymentPostprocessing = 0;')
 frameworks=obj('frameworks','isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;')
-resources=obj('resources',f'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = {arr([privacyBuild,assetsBuild])}; runOnlyForDeploymentPostprocessing = 0;')
+resources=obj('resources',f'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = {arr([privacyBuild,stringsBuild,assetsBuild])}; runOnlyForDeploymentPostprocessing = 0;')
 
 configs=[];projconfigs=[]
 for conf in ('Debug','Release'):
-    settings={'PRODUCT_NAME':'Still','PRODUCT_BUNDLE_IDENTIFIER':'$(STILL_APP_BUNDLE_IDENTIFIER)','IPHONEOS_DEPLOYMENT_TARGET':'17.0','SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','TARGETED_DEVICE_FAMILY':'1,2','SWIFT_VERSION':'5.0','CLANG_CXX_LANGUAGE_STANDARD':'c++17','INFOPLIST_FILE':'iOS-Info.plist','ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','SWIFT_INCLUDE_PATHS':'$(SRCROOT)/Sources/NoiseDSP/include','HEADER_SEARCH_PATHS':'"$(SRCROOT)/Sources/NoiseDSP/include"','GCC_C_LANGUAGE_STANDARD':'c11','CODE_SIGN_STYLE':'Automatic','CODE_SIGN_ENTITLEMENTS':'Still.entitlements' if spatial else '', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'$(inherited) STILL_SPATIAL_CAPABILITIES' if spatial else '$(inherited)','SWIFT_OPTIMIZATION_LEVEL':'-O' if conf=='Release' else '-Onone','GCC_OPTIMIZATION_LEVEL':'3' if conf=='Release' else '0','ENABLE_USER_SCRIPT_SANDBOXING':'YES','DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym' if conf=='Release' else 'dwarf','MARKETING_VERSION':'1.0','CURRENT_PROJECT_VERSION':'1'}
+    settings={'PRODUCT_NAME':'Still','PRODUCT_BUNDLE_IDENTIFIER':'$(STILL_APP_BUNDLE_IDENTIFIER)','IPHONEOS_DEPLOYMENT_TARGET':'17.0','SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','TARGETED_DEVICE_FAMILY':'1,2','SWIFT_VERSION':'5.0','CLANG_CXX_LANGUAGE_STANDARD':'c++17','INFOPLIST_FILE':'iOS-Info.plist','ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','SWIFT_INCLUDE_PATHS':'$(SRCROOT)/Sources/NoiseDSP/include','HEADER_SEARCH_PATHS':'"$(SRCROOT)/Sources/NoiseDSP/include"','GCC_C_LANGUAGE_STANDARD':'c11','CODE_SIGN_STYLE':'Automatic','CODE_SIGN_ENTITLEMENTS':'Still.entitlements' if spatial else '', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'$(inherited) STILL_SPATIAL_CAPABILITIES' if spatial else '$(inherited)','SWIFT_OPTIMIZATION_LEVEL':'-O' if conf=='Release' else '-Onone','GCC_OPTIMIZATION_LEVEL':'3' if conf=='Release' else '0','ENABLE_USER_SCRIPT_SANDBOXING':'YES','DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym' if conf=='Release' else 'dwarf','MARKETING_VERSION':'1.0','CURRENT_PROJECT_VERSION':'2'}
     text=' '.join(f'{k} = {q(v)};' for k,v in settings.items())
     configs.append(obj('target'+conf,f'isa = XCBuildConfiguration; buildSettings = {{ {text} }}; name = {conf};'))
     projconfigs.append(obj('project'+conf,f'isa = XCBuildConfiguration; buildSettings = {{ CLANG_ENABLE_MODULES = YES; STILL_APP_BUNDLE_IDENTIFIER = "local.still.noise"; }}; name = {conf};'))
@@ -107,7 +111,7 @@ if widget_target:
 app_phases=[sources,frameworks,resources]+([embed_phase] if embed_phase else [])
 target=obj('target',f'isa = PBXNativeTarget; buildConfigurationList = {tcl}; buildPhases = {arr(app_phases)}; buildRules = (); dependencies = {arr(target_deps)}; name = Still; productName = Still; productReference = {product}; productType = "com.apple.product-type.application";')
 all_targets=[target]+([widget_target] if widget_target else [])
-objects[project_id]=f'isa = PBXProject; attributes = {{ LastUpgradeCheck = 1600; TargetAttributes = {{ {target} = {{ SystemCapabilities = {{ com.apple.BackgroundModes = {{ enabled = 1; }}; }}; }}; }}; }}; buildConfigurationList = {pcl}; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en,Base); mainGroup = {rootgroup}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; targets = {arr(all_targets)};'
+objects[project_id]=f'isa = PBXProject; attributes = {{ LastUpgradeCheck = 1600; TargetAttributes = {{ {target} = {{ SystemCapabilities = {{ com.apple.BackgroundModes = {{ enabled = 1; }}; }}; }}; }}; }}; buildConfigurationList = {pcl}; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en,Base,es,fr,de,it,"pt-BR",ja,ko,"zh-Hans","zh-Hant"); mainGroup = {rootgroup}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; targets = {arr(all_targets)};'
 
 folder=ROOT/'Still.xcodeproj';folder.mkdir(exist_ok=True)
 (folder/'project.pbxproj').write_text('// !$*UTF8*$!\n{ archiveVersion = 1; classes = {}; objectVersion = 56; objects = {\n'+'\n'.join(f'{key} = {{ {val} }};' for key,val in objects.items())+f'\n}}; rootObject = {project_id}; }}\n')
