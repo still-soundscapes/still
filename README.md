@@ -1,15 +1,17 @@
 <p align="center">
-  <img src="Assets.xcassets/AppIcon.appiconset/AppIcon-Light.png" alt="Still app icon" width="96" height="96" style="border-radius: 22px;" />
+  <a href="https://still-soundscapes.github.io/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/art/repo-banner-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="docs/art/repo-banner-light.svg" />
+      <img alt="Still — Some space for yourself. Five gentle 3D soundscapes for iPhone, iPad, and Mac." src="docs/art/repo-banner-light.svg" width="100%" />
+    </picture>
+  </a>
 </p>
 
-<h1 align="center">Still</h1>
-
 <p align="center">
-  <strong>Some space for yourself.</strong><br/>
-  Five gentle 3D soundscapes for iPhone, iPad, and Mac — generated live so you never hear a loop.<br/>
-  <a href="https://still-soundscapes.github.io/">Website</a> ·
-  <a href="https://still-soundscapes.github.io/support.html">Support</a> ·
-  <a href="https://still-soundscapes.github.io/privacy.html">Privacy</a> ·
+  <a href="https://still-soundscapes.github.io/">Website</a> &nbsp;·&nbsp;
+  <a href="https://still-soundscapes.github.io/support.html">Support</a> &nbsp;·&nbsp;
+  <a href="https://still-soundscapes.github.io/privacy.html">Privacy</a> &nbsp;·&nbsp;
   <a href="https://github.com/still-soundscapes/still/wiki">Technical Wiki</a>
 </p>
 
