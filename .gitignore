@@ -1,6 +1,7 @@
 # Build outputs & generated Xcode project (regenerate via python3 generate_project.py)
 .build/
 .cache/
+.derived/
 .test-build/
 build/
 Still.xcodeproj/
