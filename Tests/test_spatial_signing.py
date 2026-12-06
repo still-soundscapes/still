@@ -221,6 +221,62 @@ class SigningTests(unittest.TestCase):
                 self.assertIn('prerequisites', result)
                 self.assertIn('not verified', result)
 
+    def test_checker_rejects_stray_finderinfo_and_resourcefork_xattrs(self):
+        m = checker()
+        for attr in ('com.apple.FinderInfo', 'com.apple.ResourceFork'):
+            with self.subTest(attr=attr), tempfile.TemporaryDirectory() as directory:
+                bundle = Path(directory) / 'Still.app'
+                content = bundle / 'Contents'
+                content.mkdir(parents=True)
+                (content / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': BUNDLE}))
+
+                def command(args, **kwargs):
+                    if args[0] == 'xattr':
+                        return subprocess.CompletedProcess(args, 0, f'{bundle}: {attr}\n'.encode(), b'')
+                    return subprocess.CompletedProcess(args, 0, b'', b'')
+
+                with patch.object(m.subprocess, 'run', side_effect=command), self.assertRaises(ValueError):
+                    m.check_bundle(bundle, spatial=False)
+
+    def test_checker_verifies_embedded_appex_signatures_when_present(self):
+        m = checker()
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / 'Still.app'
+            appex = bundle / 'PlugIns/StillWidgets.appex'
+            appex.mkdir(parents=True)
+            info = {
+                'CFBundleIdentifier': BUNDLE,
+                'CFBundleSupportedPlatforms': ['iPhoneOS'],
+                'AVGameBypassSystemSpatialAudio': True,
+            }
+            (bundle / 'Info.plist').write_bytes(plistlib.dumps(info))
+            p = profile('iOS', spatial=False)
+            (bundle / 'embedded.mobileprovision').write_bytes(b'CMS fixture')
+            seen = []
+
+            def command(args, **kwargs):
+                seen.append(args)
+                if args[0] == 'security':
+                    return subprocess.CompletedProcess(args, 0, plistlib.dumps(p), b'')
+                for arg in args:
+                    if arg.startswith('--extract-certificates='):
+                        Path(arg.split('=', 1)[1] + '0').write_bytes(b'fixture leaf certificate')
+                output = plistlib.dumps(p['Entitlements']) if '--entitlements' in args else b''
+                return subprocess.CompletedProcess(args, 0, output, b'')
+
+            with patch.object(m.subprocess, 'run', side_effect=command):
+                m.check_bundle(bundle, spatial=False)
+            self.assertIn(['codesign', '--verify', '--strict', str(appex)], seen)
+
+            def fail_appex(args, **kwargs):
+                if args == ['codesign', '--verify', '--strict', str(appex)]:
+                    raise subprocess.CalledProcessError(1, args)
+                return command(args, **kwargs)
+
+            with patch.object(m.subprocess, 'run', side_effect=fail_appex), \
+                 self.assertRaises(subprocess.CalledProcessError):
+                m.check_bundle(bundle, spatial=False)
+
 
 if __name__ == '__main__':
     unittest.main()

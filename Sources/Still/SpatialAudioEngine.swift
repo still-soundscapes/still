@@ -5,30 +5,99 @@ import CoreAudio
 import Security
 #endif
 
+// Holds audio graph and DSP handles so deinit can tear down safely on the main queue
+// even if the final reference to SpatialAudioEngine drops off-main.
+private final class EngineResources: @unchecked Sendable {
+    var engine: AVAudioEngine?
+    var stereoSource: AVAudioSourceNode?
+    var primaryDSP: OpaquePointer?
+    var spatialDSPs: [OpaquePointer] = []
+    var spatialNodes: [AVAudioSourceNode] = []
+    var environment: AVAudioEnvironmentNode?
+    var outputLimiter: AVAudioUnitEffect?
+    var checkDSP: OpaquePointer?
+    var checkNode: AVAudioSourceNode?
+    #if os(macOS)
+    var defaultDeviceListener: AudioObjectPropertyListenerBlock?
+    #endif
+
+    func tearDown() {
+        engine?.stop()
+        if let stereoSource { engine?.detach(stereoSource) }
+        for node in spatialNodes { engine?.detach(node) }
+        if let checkNode { engine?.detach(checkNode) }
+        if let environment { engine?.detach(environment) }
+        if let outputLimiter { engine?.detach(outputLimiter) }
+        stereoSource = nil
+        engine = nil
+        environment = nil
+        outputLimiter = nil
+        spatialNodes = []
+        if spatialDSPs.isEmpty {
+            if let primaryDSP { noise_destroy(primaryDSP) }
+        } else {
+            for pointer in spatialDSPs { noise_destroy(pointer) }
+        }
+        spatialDSPs = []
+        primaryDSP = nil
+        if let checkDSP { noise_destroy(checkDSP) }
+        checkDSP = nil
+        checkNode = nil
+    }
+
+    func stopDeviceMonitoring() {
+        #if os(macOS)
+        guard let listener = defaultDeviceListener else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            DispatchQueue.main,
+            listener
+        )
+        defaultDeviceListener = nil
+        #endif
+    }
+}
+
 // Owns the AVAudioEngine graph, AVAudioEnvironmentNode, mono point emitters,
 // and opaque C++ NoiseDSP handles. Real-time render blocks capture only raw pointers.
-final class SpatialAudioEngine {
-    private(set) var engine: AVAudioEngine?
-    private(set) var stereoSource: AVAudioSourceNode?
-    private(set) var primaryDSP: OpaquePointer?
-    private(set) var spatialDSPs: [OpaquePointer] = []
-    private(set) var spatialNodes: [AVAudioSourceNode] = []
-    private(set) var environment: AVAudioEnvironmentNode?
-    private(set) var outputLimiter: AVAudioUnitEffect?
-    private(set) var checkDSP: OpaquePointer?
-    private(set) var checkNode: AVAudioSourceNode?
+@MainActor final class SpatialAudioEngine {
+    private let resources = EngineResources()
+
+    var engine: AVAudioEngine? { resources.engine }
+    var stereoSource: AVAudioSourceNode? { resources.stereoSource }
+    var primaryDSP: OpaquePointer? { resources.primaryDSP }
+    var spatialDSPs: [OpaquePointer] { resources.spatialDSPs }
+    var spatialNodes: [AVAudioSourceNode] { resources.spatialNodes }
+    var environment: AVAudioEnvironmentNode? { resources.environment }
+    var outputLimiter: AVAudioUnitEffect? { resources.outputLimiter }
+    var checkDSP: OpaquePointer? { resources.checkDSP }
+    var checkNode: AVAudioSourceNode? { resources.checkNode }
+    var isRunning: Bool { resources.engine?.isRunning == true }
     private(set) var sampleRate = 0.0
 
     #if os(macOS)
-    private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
     private(set) var outputDeviceID = AudioDeviceID(0)
     #else
     private var builtIOSRouteSignature: String?
     #endif
 
     deinit {
-        stopDeviceMonitoring()
-        tearDown()
+        let box = resources
+        if Thread.isMainThread {
+            box.stopDeviceMonitoring()
+            box.tearDown()
+        } else {
+            DispatchQueue.main.async {
+                box.stopDeviceMonitoring()
+                box.tearDown()
+            }
+        }
     }
 
     static var headTrackingRequested: Bool {
@@ -80,11 +149,80 @@ final class SpatialAudioEngine {
         emitter.reverbBlend = 0
     }
 
-    static func monoSource(pointer: OpaquePointer, format: AVAudioFormat) -> AVAudioSourceNode {
-        AVAudioSourceNode(format: format) { _, _, frames, buffers in
+    nonisolated private static func zeroBuffers(_ list: UnsafeMutableAudioBufferListPointer) {
+        for buffer in list {
+            if let data = buffer.mData, buffer.mDataByteSize > 0 {
+                memset(data, 0, Int(buffer.mDataByteSize))
+            }
+        }
+    }
+
+    nonisolated static func monoSource(pointer: OpaquePointer, format: AVAudioFormat) -> AVAudioSourceNode {
+        AVAudioSourceNode(format: format) { isSilence, _, frameCount, buffers in
             let list = UnsafeMutableAudioBufferListPointer(buffers)
-            guard list.count == 1, let data = list[0].mData else { return kAudio_ParamError }
+            guard !list.isEmpty else {
+                isSilence.pointee = true
+                return kAudio_ParamError
+            }
+            guard list.count == 1, let data = list[0].mData else {
+                Self.zeroBuffers(list)
+                isSilence.pointee = true
+                return kAudio_ParamError
+            }
+            let stride = UInt32(MemoryLayout<Float>.stride)
+            let capacityFrames = list[0].mDataByteSize / stride
+            let frames = min(frameCount, capacityFrames)
+            guard frames > 0 else {
+                Self.zeroBuffers(list)
+                isSilence.pointee = true
+                return noErr
+            }
+            if frames < frameCount {
+                Self.zeroBuffers(list)
+            }
             noise_render(pointer, data.assumingMemoryBound(to: Float.self), nil, frames)
+            return noErr
+        }
+    }
+
+    nonisolated private static func makeStereoSource(pointer: OpaquePointer, format: AVAudioFormat) -> AVAudioSourceNode {
+        AVAudioSourceNode(format: format) { isSilence, _, frameCount, buffers -> OSStatus in
+            let list = UnsafeMutableAudioBufferListPointer(buffers)
+            guard !list.isEmpty else {
+                isSilence.pointee = true
+                return noErr
+            }
+            let stride = UInt32(MemoryLayout<Float>.stride)
+            var frames = frameCount
+            for buffer in list {
+                guard buffer.mData != nil else {
+                    Self.zeroBuffers(list)
+                    isSilence.pointee = true
+                    return noErr
+                }
+                let capacityFrames = buffer.mDataByteSize / stride
+                if capacityFrames < frames {
+                    frames = capacityFrames
+                }
+            }
+            guard frames > 0, let first = list[0].mData else {
+                Self.zeroBuffers(list)
+                isSilence.pointee = true
+                return noErr
+            }
+            if frames < frameCount {
+                Self.zeroBuffers(list)
+            }
+            let left = first.assumingMemoryBound(to: Float.self)
+            let right = list.count > 1 ? list[1].mData?.assumingMemoryBound(to: Float.self) : nil
+            noise_render(pointer, left, right, frames)
+            if list.count > 2 {
+                for index in 2..<list.count {
+                    if let extra = list[index].mData, list[index].mDataByteSize > 0 {
+                        memset(extra, 0, Int(list[index].mDataByteSize))
+                    }
+                }
+            }
             return noErr
         }
     }
@@ -125,8 +263,8 @@ final class SpatialAudioEngine {
         #endif
         if spatial {
             let count = max(1, emitterCount)
-            engine = newEngine
-            primaryDSP = ptr
+            resources.engine = newEngine
+            resources.primaryDSP = ptr
             sampleRate = sr
 
             for i in 0..<count {
@@ -138,12 +276,12 @@ final class SpatialAudioEngine {
                         userInfo: [NSLocalizedDescriptionKey: "Could not create spatial sources."]
                     )
                 }
-                spatialDSPs.append(pointer)
+                resources.spatialDSPs.append(pointer)
             }
 
             let space = AVAudioEnvironmentNode()
             Self.configureSpatialEnvironment(space, offline: offlineRate != nil, headTracking: headTracking)
-            environment = space
+            resources.environment = space
             newEngine.attach(space)
 
             if product {
@@ -155,7 +293,7 @@ final class SpatialAudioEngine {
                     componentFlags: 0,
                     componentFlagsMask: 0
                 ))
-                outputLimiter = limiter
+                resources.outputLimiter = limiter
                 newEngine.attach(limiter)
                 let status = AudioUnitSetParameter(
                     limiter.audioUnit,
@@ -181,13 +319,13 @@ final class SpatialAudioEngine {
             }
 
             let mono = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1)!
-            var pointers = spatialDSPs
+            var pointers = resources.spatialDSPs
             if includeDiagnosticReference {
                 guard let reference = noise_create(sr, seed) else {
                     tearDown()
                     throw NSError(domain: "Still.Audio", code: 2)
                 }
-                checkDSP = reference
+                resources.checkDSP = reference
                 pointers.append(reference)
             }
 
@@ -196,27 +334,20 @@ final class SpatialAudioEngine {
                 newEngine.attach(emitter)
                 newEngine.connect(emitter, to: space, fromBus: 0, toBus: space.nextAvailableInputBus, format: mono)
                 Self.configureSpatialEmitter(emitter)
-                if pointer == checkDSP {
-                    checkNode = emitter
+                if pointer == resources.checkDSP {
+                    resources.checkNode = emitter
                 } else {
-                    spatialNodes.append(emitter)
+                    resources.spatialNodes.append(emitter)
                 }
             }
             newEngine.prepare()
             return
         }
 
-        let node = AVAudioSourceNode(format: format) { _, _, frames, buffers -> OSStatus in
-            let list = UnsafeMutableAudioBufferListPointer(buffers)
-            guard let first = list[0].mData else { return 0 }
-            let left = first.assumingMemoryBound(to: Float.self)
-            let right = list.count > 1 ? list[1].mData?.assumingMemoryBound(to: Float.self) : nil
-            noise_render(ptr, left, right, frames)
-            return 0
-        }
-        primaryDSP = ptr
-        stereoSource = node
-        engine = newEngine
+        let node = Self.makeStereoSource(pointer: ptr, format: format)
+        resources.primaryDSP = ptr
+        resources.stereoSource = node
+        resources.engine = newEngine
         sampleRate = sr
         newEngine.attach(node)
         newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
@@ -252,32 +383,12 @@ final class SpatialAudioEngine {
         engine.attach(reference)
         engine.connect(reference, to: environment, fromBus: 0, toBus: environment.nextAvailableInputBus, format: mono)
         Self.configureSpatialEmitter(reference)
-        self.checkNode = reference
+        resources.checkNode = reference
     }
     #endif
 
     func tearDown() {
-        engine?.stop()
-        if let stereoSource { engine?.detach(stereoSource) }
-        for node in spatialNodes { engine?.detach(node) }
-        if let checkNode { engine?.detach(checkNode) }
-        if let environment { engine?.detach(environment) }
-        if let outputLimiter { engine?.detach(outputLimiter) }
-        stereoSource = nil
-        engine = nil
-        environment = nil
-        outputLimiter = nil
-        spatialNodes = []
-        if spatialDSPs.isEmpty {
-            if let primaryDSP { noise_destroy(primaryDSP) }
-        } else {
-            for pointer in spatialDSPs { noise_destroy(pointer) }
-        }
-        spatialDSPs = []
-        primaryDSP = nil
-        if let checkDSP { noise_destroy(checkDSP) }
-        checkDSP = nil
-        checkNode = nil
+        resources.tearDown()
     }
 
     // MARK: - Output Route Query & Monitoring
@@ -327,16 +438,16 @@ final class SpatialAudioEngine {
     }
     #endif
 
-    func startDeviceMonitoring(onChange: @escaping () -> Void) {
+    func startDeviceMonitoring(onChange: @escaping @MainActor () -> Void) {
         #if os(macOS)
-        guard defaultDeviceListener == nil else { return }
+        guard resources.defaultDeviceListener == nil else { return }
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         let listener: AudioObjectPropertyListenerBlock = { _, _ in
-            onChange()
+            MainActor.assumeIsolated { onChange() }
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
@@ -345,26 +456,12 @@ final class SpatialAudioEngine {
             listener
         )
         if status == noErr {
-            defaultDeviceListener = listener
+            resources.defaultDeviceListener = listener
         }
         #endif
     }
 
     func stopDeviceMonitoring() {
-        #if os(macOS)
-        guard let listener = defaultDeviceListener else { return }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        _ = AudioObjectRemovePropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            DispatchQueue.main,
-            listener
-        )
-        defaultDeviceListener = nil
-        #endif
+        resources.stopDeviceMonitoring()
     }
 }

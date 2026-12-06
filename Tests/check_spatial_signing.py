@@ -62,6 +62,17 @@ def validate_identity(profile, identity):
     require(matches[0] in certificates, 'Signing identity is not authorized by the profile')
 
 
+def check_xattrs(bundle):
+    result = subprocess.run(['xattr', '-r', str(bundle)], check=True, capture_output=True)
+    output = result.stdout.decode('utf-8', errors='replace') if isinstance(result.stdout, bytes) else result.stdout
+    forbidden = [
+        line.strip()
+        for line in output.splitlines()
+        if 'com.apple.FinderInfo' in line or 'com.apple.ResourceFork' in line
+    ]
+    require(not forbidden, 'Disallowed extended attributes present on bundle: ' + ', '.join(forbidden))
+
+
 def check_bundle(bundle, *, spatial):
     bundle = Path(bundle)
     mac = (bundle / 'Contents/Info.plist').is_file()
@@ -71,7 +82,12 @@ def check_bundle(bundle, *, spatial):
     if not mac:
         require(info.get('CFBundleSupportedPlatforms') == ['iPhoneOS'], 'Expected a physical iOS build, not simulator')
         require(info.get('AVGameBypassSystemSpatialAudio') is True, 'iOS app must request game spatialization bypass')
+    check_xattrs(bundle)
     subprocess.run(['codesign', '--verify', '--strict', str(bundle)], check=True, capture_output=True)
+    plugins_dir = content / 'PlugIns'
+    if plugins_dir.is_dir():
+        for appex in sorted(plugins_dir.glob('*.appex')):
+            subprocess.run(['codesign', '--verify', '--strict', str(appex)], check=True, capture_output=True)
     result = subprocess.run(['codesign', '-d', '--entitlements', ':-', str(bundle)], check=True, capture_output=True)
     signed = plistlib.loads(result.stdout) if result.stdout.strip() else {}
     if not spatial:

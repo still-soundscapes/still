@@ -62,6 +62,7 @@ class BuildPathTests(unittest.TestCase):
         shutil.copy(ROOT / 'Resources/AppIcon.icns', self.root / 'Resources/AppIcon.icns')
         self.external = self.home / 'Library/Developer/Projects/Still'
         self.bundle = self.external / 'Build/Products/Release/Still.app'
+        self.staging = Path(str(self.bundle) + '.staging')
         self.binary = self.bundle / 'Contents/MacOS/Still'
         self.old_binary = self.root / 'build/Still.app/Contents/MacOS/Still'
         self.old_binary.parent.mkdir(parents=True)
@@ -84,7 +85,7 @@ class BuildPathTests(unittest.TestCase):
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
     def cached_binary(self):
-        self.binary.parent.mkdir(parents=True)
+        self.binary.parent.mkdir(parents=True, exist_ok=True)
         self.binary.write_bytes(b'cached fixture executable')
 
     def launch(self, args=()):
@@ -110,7 +111,10 @@ class BuildPathTests(unittest.TestCase):
         self.assertEqual(swift['clang'], str(self.external / 'Cache/clang'))
         self.assertEqual(swift['swift'], swift['clang'])
         self.assertEqual([c['name'] for c in calls], ['swift', 'xattr', 'codesign', 'python3'])
-        self.assertEqual(calls[-1]['args'], ['Tests/check_spatial_signing.py', str(self.bundle), '--basic'])
+        self.assertEqual(calls[1]['args'], ['-cr', str(self.staging)])
+        self.assertEqual(calls[2]['args'][-1], str(self.staging))
+        self.assertEqual(calls[-1]['args'], ['Tests/check_spatial_signing.py', str(self.staging), '--basic'])
+        self.assertFalse(self.staging.exists(), 'Staging bundle must be swapped or cleaned up')
         self.assertIn(str(self.bundle), result.stdout)
 
     def test_authorized_build_preflights_and_checks_external_bundle(self):
@@ -120,16 +124,21 @@ class BuildPathTests(unittest.TestCase):
         calls = self.read_calls()
         self.assertEqual(calls[0]['name'], 'python3')
         self.assertIn('--profile', calls[0]['args'])
-        self.assertEqual(calls[-1]['args'], ['Tests/check_spatial_signing.py', str(self.bundle)])
+        self.assertEqual(calls[-1]['args'], ['Tests/check_spatial_signing.py', str(self.staging)])
+        self.assertFalse(self.staging.exists(), 'Staging bundle must be swapped or cleaned up')
         self.assertEqual((self.bundle / 'Contents/embedded.provisionprofile').read_bytes(), b'fixture profile')
         self.assertEqual(self.old_binary.read_bytes(), b'old app stays untouched')
 
     def test_signing_or_verification_failure_never_reports_success(self):
+        self.cached_binary()
         for setting in ('SIGN_FAILURE', 'CHECK_FAILURE'):
             with self.subTest(setting=setting):
                 result = self.run_script(**{setting: '7'})
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertNotIn('Built:', result.stdout)
+                self.assertEqual(self.binary.read_bytes(), b'cached fixture executable',
+                                 'Prior verified Still.app must be preserved on signing or check failure')
+                self.assertFalse(self.staging.exists(), 'Failed staging bundle must be cleaned up')
                 self.assertEqual(self.old_binary.read_bytes(), b'old app stays untouched')
 
     def test_spatial_scripts_link_external_dsp_object(self):

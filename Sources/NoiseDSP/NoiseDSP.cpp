@@ -588,8 +588,22 @@ void noise_destroy(NoiseDSP *d) {
     delete d;
 }
 
+static bool validParameters(const NoiseParameters &p) {
+    return std::isfinite(p.volume) && p.volume >= 0 && p.volume <= 1 &&
+        std::isfinite(p.color) && p.color >= 0 && p.color <= 2 &&
+        std::isfinite(p.highpass) && p.highpass >= 0 && p.highpass <= 200000 &&
+        std::isfinite(p.lowpass) && p.lowpass >= 0 && p.lowpass <= 200000 &&
+        std::isfinite(p.warmth) && p.warmth >= -24 && p.warmth <= 24 &&
+        std::isfinite(p.presence) && p.presence >= -24 && p.presence <= 24 &&
+        std::isfinite(p.width) && p.width >= 0 && p.width <= 1 &&
+        std::isfinite(p.motion) && p.motion >= 0 && p.motion <= 1 &&
+        p.texture >= 0 && p.texture <= 5 &&
+        std::isfinite(p.timerSeconds) && p.timerSeconds >= 0 && p.timerSeconds <= 28800 &&
+        std::isfinite(p.timerStartRemaining) && p.timerStartRemaining >= -1 && p.timerStartRemaining <= 28800;
+}
+
 int noise_submit(NoiseDSP *d, NoiseParameters p) {
-    if (!d) return 0;
+    if (!d || !validParameters(p)) return 0;
     auto w = d->write.load(std::memory_order_relaxed);
     if (w - d->read.load(std::memory_order_acquire) >= 64) return 0;
     if (!d->hasCalibration ||
@@ -669,19 +683,31 @@ int noise_submit_layer(NoiseDSP *d, NoiseParameters p, NoiseLayer layer) {
 }
 
 double noise_remaining(NoiseDSP *d) {
+    if (!d) return -1;
     auto r = d->remain.load(std::memory_order_relaxed);
     return r == UINT32_MAX ? -1 : double(r) / 10.0;
 }
 
 int noise_finished(NoiseDSP *d) {
+    if (!d) return 0;
     return d->finished.load(std::memory_order_relaxed) != 0;
 }
 
 uint32_t noise_timer_revision(NoiseDSP *d) {
+    if (!d) return 0;
     return d->appliedTimerRevision.load(std::memory_order_acquire);
 }
 
 void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
+    if (!d) {
+        if (l) std::fill_n(l, frames, 0.0f);
+        if (r) std::fill_n(r, frames, 0.0f);
+        return;
+    }
+    if (!l) {
+        if (r) std::fill_n(r, frames, 0.0f);
+        return;
+    }
     auto rd = d->read.load(std::memory_order_relaxed);
     auto wr = d->write.load(std::memory_order_acquire);
     while (rd != wr) {
@@ -720,7 +746,7 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
         for (uint32_t i = 0; i < frames; i++) {
             c.volume += (std::clamp(t.volume, 0.0f, 1.0f) - c.volume) * smooth;
             bool playing = t.playing && !d->finished.load(std::memory_order_relaxed);
-            d->gate += ((playing ? 1.0 : 0.0) - d->gate) * fade;
+            d->gate = clean(d->gate + ((playing ? 1.0 : 0.0) - d->gate) * fade);
 
             double tf = 1.0;
             if (d->remaining >= 0) {
@@ -778,7 +804,7 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
             }
 
             bool playing = t.playing && !d->finished.load(std::memory_order_relaxed);
-            d->gate += ((playing ? 1.0 : 0.0) - d->gate) * fade;
+            d->gate = clean(d->gate + ((playing ? 1.0 : 0.0) - d->gate) * fade);
 
             double tf = 1.0;
             if (d->remaining >= 0) {
@@ -849,6 +875,7 @@ void noise_render_surround(
     float *l, float *r, float *c, float *lfe,
     float *ls, float *rs, float *lb, float *rb,
     uint32_t frames, int direction) {
+    if (!d || !l || !r || !c || !lfe || !ls || !rs || !lb || !rb) return;
     noise_render(d, l, nullptr, frames);
     float *channels[8] = {l, r, c, lfe, ls, rs, lb, rb};
     const double base[6] = {-90, 90, 0, 180, -150, 150};
@@ -891,6 +918,7 @@ void noise_render_spatial(
     float *ls, float *rs, float *lb, float *rb,
     float *up, float *down,
     uint32_t frames, int direction) {
+    if (!d || !l || !r || !c || !lfe || !ls || !rs || !lb || !rb || !up || !down) return;
     noise_render(d, l, nullptr, frames);
     float *channels[10] = {l, r, c, lfe, ls, rs, lb, rb, up, down};
     const double base[8] = {-30, 30, 0, 180, 0, 0, -150, 150};

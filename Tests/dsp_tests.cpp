@@ -342,6 +342,30 @@ int main(){
  }
  std::cout<<"PASS legacy bed utility: eight isolated positions, equal power, full-range top/bottom, silent LFE and stable movement\n";
  auto stable=noise_create(48000,45);
+ // Diagnostic noise_submit must reject non-finite or out-of-range parameters, and null renders must not crash.
+ {
+  auto bad=params(1);bad.volume=NAN;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.volume=1.5f;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.color=INFINITY;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.highpass=-1;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.lowpass=NAN;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.warmth=30;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.presence=-30;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.width=2;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.motion=-0.1f;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.texture=6;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.timerSeconds=-5;assert(noise_submit(stable,bad)==0);
+  bad=params(1);bad.timerStartRemaining=NAN;assert(noise_submit(stable,bad)==0);
+  std::vector<float> z(16, 1.0f), zr(16, 1.0f);
+  noise_render(nullptr, z.data(), zr.data(), 16);
+  for(int i=0;i<16;i++)assert(z[i]==0.0f && zr[i]==0.0f);
+  std::fill(zr.begin(), zr.end(), 1.0f);
+  noise_render(stable, nullptr, zr.data(), 16);
+  for(int i=0;i<16;i++)assert(zr[i]==0.0f);
+  assert(noise_remaining(nullptr)==-1);
+  assert(noise_finished(nullptr)==0);
+  assert(noise_timer_revision(nullptr)==0);
+ }
  for(int block=0;block<200;block++){p=params(block%3);p.texture=block%6;p.width=(block%2);p.highpass=block%2?800:20;p.lowpass=block%2?1000:20000;p.warmth=block%2?9:-9;p.presence=-p.warmth;noise_submit(stable,p);noise_render(stable,l.data(),r.data(),2048);for(int i=0;i<2048;i++)assert(std::isfinite(l[i])&&std::abs(l[i])<=.95);}
  p.playing=0;noise_submit(stable,p);noise_render(stable,l.data(),r.data(),N);noise_render(stable,l.data(),r.data(),N);for(int i=N-128;i<N;i++)assert(std::abs(l[i])<1e-6);noise_destroy(stable);
  std::cout<<"PASS reproducibility, queue overflow, exact timer silence, texture bounds, stereo correlation, rapid control stability, pause fade\n";
