@@ -12,7 +12,7 @@
   <a href="https://still-soundscapes.github.io/">Website</a> &nbsp;·&nbsp;
   <a href="https://still-soundscapes.github.io/support.html">Support</a> &nbsp;·&nbsp;
   <a href="https://still-soundscapes.github.io/privacy.html">Privacy</a> &nbsp;·&nbsp;
-  <a href="https://github.com/still-soundscapes/still/wiki">Technical Wiki</a>
+  <a href="docs/README.md">Technical Docs</a>
 </p>
 
 <p align="center">
@@ -79,13 +79,13 @@ python3 -m unittest discover -s Tests -p "test_*.py"
 
 ---
 
-## Technical Deep Dives (Wiki)
+## Technical Deep Dives
 
-We keep engineering details out of the user-facing website and organized in the [**Wiki**](https://github.com/still-soundscapes/still/wiki) (also mirrored under `docs/wiki/`):
+We keep engineering details out of the user-facing website and organized under [**`docs/`**](docs/README.md):
 
-- [**Architecture & 3D Audio Engine**](https://github.com/still-soundscapes/still/wiki/Architecture-and-3D-Audio) — C++17 procedural DSP, 12-emitter `AVAudioEnvironmentNode` graph, Poisson spectral drift, A-weighted loudness balancing, and bumpless Canvas phase integration.
-- [**Overnight Power Engineering**](https://github.com/still-soundscapes/still/wiki/Overnight-Power-Engineering) — How Still minimizes locked-screen wakeups and CPU overhead over an 8-hour night.
-- [**Spatial Signing & Verification**](https://github.com/still-soundscapes/still/wiki/Spatial-Signing-and-Verification) — Provisioning Personalized Spatial Audio & Head Pose capabilities on macOS/iOS, silent regression suites, and blinded spatial listening tests.
+- [**Architecture & 3D Audio Engine**](docs/Architecture-and-3D-Audio.md) — C++17 procedural DSP, 12-emitter `AVAudioEnvironmentNode` graph, Poisson spectral drift, A-weighted loudness balancing, and bumpless Canvas phase integration.
+- [**Overnight Power Engineering**](docs/Overnight-Power-Engineering.md) — How Still minimizes locked-screen wakeups and CPU overhead over an 8-hour night.
+- [**Spatial Signing & Verification**](docs/Spatial-Signing-and-Verification.md) — Provisioning Personalized Spatial Audio & Head Pose capabilities on macOS/iOS, silent regression suites, and blinded spatial listening tests.
 
 ---
 

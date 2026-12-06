@@ -34,5 +34,5 @@ bash build.sh
 - **iOS Simulator Compile Check:** `bash run-simulator.sh --build-only`.
 
 ### Live Listening & Blinded Spatial Perception
-- `Tests/spatial_perception.py` prepares and runs a single-blind headphone test comparing continuous noise, ramped bursts, and dry speech through the production spatial graph (see `docs/SPATIAL-PERCEPTION.md`).
+- `Tests/spatial_perception.py` prepares and runs a single-blind headphone test comparing continuous noise, ramped bursts, and dry speech through the production spatial graph (see [`SPATIAL-PERCEPTION.md`](SPATIAL-PERCEPTION.md)).
 - `test-spatial.sh` and `test-spatial-media.sh` play live audio — lower device volume before running.
