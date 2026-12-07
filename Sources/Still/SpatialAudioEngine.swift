@@ -83,6 +83,7 @@ private final class EngineResources: @unchecked Sendable {
 
     #if os(macOS)
     private(set) var outputDeviceID = AudioDeviceID(0)
+    private var outputDeviceSeeded = false
     #else
     private var builtIOSRouteSignature: String?
     #endif
@@ -414,8 +415,9 @@ private final class EngineResources: @unchecked Sendable {
            let cfName = rawName?.takeRetainedValue() {
             newName = cfName as String
         }
-        let changed = device != outputDeviceID
+        let changed = outputDeviceSeeded && device != outputDeviceID
         outputDeviceID = device
+        outputDeviceSeeded = true
         return (newName, changed, false)
         #else
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs

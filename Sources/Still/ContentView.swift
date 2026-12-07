@@ -1,6 +1,7 @@
 import SwiftUI
 #if os(iOS)
 import AVKit
+import UIKit
 #endif
 
 struct ContentView: View {
@@ -10,6 +11,7 @@ struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var badgeSize: CGFloat = 32
+    @State private var playTapFeedbackCount = 0
 
     private var surface: AppSurface { AppSurface.forScheme(colorScheme, contrast: contrast) }
     private var palette: ScenePalette { model.preferences.scene.palette(for: colorScheme) }
@@ -49,17 +51,10 @@ struct ContentView: View {
         .background(surface.canvas.ignoresSafeArea())
         .foregroundStyle(surface.ink)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.26), value: model.preferences.scene)
-        .sensoryFeedback(.impact(weight: .light), trigger: model.playing)
+        .sensoryFeedback(.impact(weight: .light), trigger: playTapFeedbackCount)
         .sensoryFeedback(.selection, trigger: model.preferences.scene)
-        .onAppear {
-            if model.nowPlayingArtworkProvider == nil {
-                model.nowPlayingArtworkProvider = { scene in
-                    SceneArtworkRenderer.nowPlayingArtwork(for: scene)
-                }
-            }
-        }
         .alert(
-            "Audio couldn’t start",
+            model.errorTitle,
             isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })
         ) {
             Button("OK") { model.error = nil }
@@ -163,7 +158,10 @@ struct ContentView: View {
     }
 
     private var playButton: some View {
-        Button { model.toggle() } label: {
+        Button {
+            playTapFeedbackCount += 1
+            model.toggle()
+        } label: {
             Label(model.playing ? String(localized: "Pause") : String(localized: "Play"), systemImage: model.playing ? "pause.fill" : "play.fill")
                 .font(.body.weight(.semibold))
                 .foregroundStyle(palette.accentInk)
@@ -502,6 +500,17 @@ private struct TintedSlider: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
+            #if os(iOS)
+            .overlay {
+                HorizontalSliderGestureOverlay(
+                    thumbDiameter: thumbDiameter,
+                    onValueChanged: { value = $0 },
+                    onDraggingChanged: { isDragging in
+                        if dragging != isDragging { dragging = isDragging }
+                    }
+                )
+            }
+            #else
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
@@ -513,6 +522,7 @@ private struct TintedSlider: View {
                         dragging = false
                     }
             )
+            #endif
         }
         .frame(height: 44)
         .accessibilityRepresentation {
@@ -543,6 +553,95 @@ private struct QuietPressStyle: ButtonStyle {
 }
 
 #if os(iOS)
+// Horizontal-dominant pan + tap recognizer overlay so vertical drags inside ScrollView
+// scroll naturally while horizontal drags adjust the slider without vertical scroll jitter.
+private struct HorizontalSliderGestureOverlay: UIViewRepresentable {
+    let thumbDiameter: CGFloat
+    let onValueChanged: (Double) -> Void
+    let onDraggingChanged: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            thumbDiameter: thumbDiameter,
+            onValueChanged: onValueChanged,
+            onDraggingChanged: onDraggingChanged
+        )
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.delegate = context.coordinator
+        pan.maximumNumberOfTouches = 1
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.thumbDiameter = thumbDiameter
+        context.coordinator.onValueChanged = onValueChanged
+        context.coordinator.onDraggingChanged = onDraggingChanged
+    }
+
+    @MainActor final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var thumbDiameter: CGFloat
+        var onValueChanged: (Double) -> Void
+        var onDraggingChanged: (Bool) -> Void
+
+        init(
+            thumbDiameter: CGFloat,
+            onValueChanged: @escaping (Double) -> Void,
+            onDraggingChanged: @escaping (Bool) -> Void
+        ) {
+            self.thumbDiameter = thumbDiameter
+            self.onValueChanged = onValueChanged
+            self.onDraggingChanged = onDraggingChanged
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else {
+                return true
+            }
+            let velocity = pan.velocity(in: view)
+            if abs(velocity.x) > 0.01 || abs(velocity.y) > 0.01 {
+                return abs(velocity.x) >= abs(velocity.y)
+            }
+            let translation = pan.translation(in: view)
+            return abs(translation.x) >= abs(translation.y)
+        }
+
+        @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            switch recognizer.state {
+            case .began, .changed:
+                onDraggingChanged(true)
+                updateValue(at: recognizer.location(in: view).x, in: view)
+            case .ended:
+                updateValue(at: recognizer.location(in: view).x, in: view)
+                onDraggingChanged(false)
+            case .cancelled, .failed:
+                onDraggingChanged(false)
+            default:
+                break
+            }
+        }
+
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended, let view = recognizer.view else { return }
+            updateValue(at: recognizer.location(in: view).x, in: view)
+        }
+
+        private func updateValue(at x: CGFloat, in view: UIView) {
+            let usableWidth = max(1, view.bounds.width - thumbDiameter)
+            let normalized = (x - thumbDiameter * 0.5) / usableWidth
+            onValueChanged(min(1, max(0, Double(normalized))))
+        }
+    }
+}
+
 // Native AirPlay 2 route picker for throwing Still onto a bedroom HomePod or AirPlay speaker.
 private struct AirPlayRouteButton: UIViewRepresentable {
     let tint: Color

@@ -5,6 +5,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cmath>
 #include <complex>
 #include <memory>
@@ -459,8 +460,10 @@ struct LayerState {
             driftStage += (driftTarget - driftStage) * driftAlpha;
             driftCurrent += (driftStage - driftCurrent) * driftAlpha;
             if ((driftTick++ & 63) == 0) {
+                const double maxHigh = fs * 0.44;
                 const double dynLow = std::clamp(p.lowHz * std::pow(2.0, driftCurrent * 0.45), 5.0, fs * 0.40);
-                const double dynHigh = std::clamp(p.highHz * std::pow(2.0, driftCurrent), dynLow * 1.35, fs * 0.44);
+                const double minHigh = std::min(dynLow * 1.35, maxHigh);
+                const double dynHigh = std::clamp(p.highHz * std::pow(2.0, driftCurrent), minHigh, maxHigh);
                 prepared.hp.set(1, dynLow, 0, fs);
                 prepared.lp.set(0, dynHigh, 0, fs);
                 // Subtle compensation updated with filter coefficients (once per 64 samples).
@@ -531,6 +534,20 @@ struct QueuedParameters {
 #endif
 };
 
+#ifndef NDEBUG
+struct SubmitGuard {
+    std::atomic<bool> &flag;
+    explicit SubmitGuard(std::atomic<bool> &f) : flag(f) {
+        const bool concurrent = flag.exchange(true, std::memory_order_acq_rel);
+        assert(!concurrent && "noise_submit* requires a single producer thread");
+        (void)concurrent;
+    }
+    ~SubmitGuard() {
+        flag.store(false, std::memory_order_release);
+    }
+};
+#endif
+
 struct NoiseDSP {
     double fs;
     Channel ch[2];
@@ -544,6 +561,9 @@ struct NoiseDSP {
     bool hasCalibration = false;
     PreparedLayer cachedLayer{};
     bool hasPreparedLayer = false;
+#ifndef NDEBUG
+    std::atomic<bool> submitting{false};
+#endif
 #ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
     std::unique_ptr<sdt_fire::Bank> fireOwner;
     std::shared_ptr<const sample_fire::Bank> samplesOwner;
@@ -557,7 +577,7 @@ struct NoiseDSP {
     double remaining = -1, total = -1, phase = 0, gate = 0;
     double weights[6]{1, 0, 0, 0, 0, 0};
     uint64_t seed;
-    bool layerMode = false, layerReady = false;
+    bool layerMode = false, layerReady = false, layerStructuralChanged = true;
     PreparedLayer pendingLayer{};
     LayerState layer{};
 #ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
@@ -603,7 +623,11 @@ static bool validParameters(const NoiseParameters &p) {
 }
 
 int noise_submit(NoiseDSP *d, NoiseParameters p) {
-    if (!d || !validParameters(p)) return 0;
+    if (!d) return 0;
+#ifndef NDEBUG
+    SubmitGuard guard(d->submitting);
+#endif
+    if (!validParameters(p)) return 0;
     auto w = d->write.load(std::memory_order_relaxed);
     if (w - d->read.load(std::memory_order_acquire) >= 64) return 0;
     if (!d->hasCalibration ||
@@ -627,7 +651,11 @@ int noise_submit(NoiseDSP *d, NoiseParameters p) {
 }
 
 int noise_submit_layer(NoiseDSP *d, NoiseParameters p, NoiseLayer layer) {
-    if (!d || !validLayer(layer) ||
+    if (!d) return 0;
+#ifndef NDEBUG
+    SubmitGuard guard(d->submitting);
+#endif
+    if (!validLayer(layer) ||
         !std::isfinite(p.volume) || p.volume < 0 || p.volume > 1 ||
         !std::isfinite(p.timerSeconds) || p.timerSeconds < 0 || p.timerSeconds > 28800 ||
         !std::isfinite(p.timerStartRemaining) || p.timerStartRemaining < -1 || p.timerStartRemaining > 28800) {
@@ -710,6 +738,7 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
     }
     auto rd = d->read.load(std::memory_order_relaxed);
     auto wr = d->write.load(std::memory_order_acquire);
+    bool drainedLayer = false;
     while (rd != wr) {
         const auto &q = d->queue[rd % 64];
         d->target = q.parameters;
@@ -717,6 +746,7 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
         d->layerMode = q.isLayer;
         if (q.isLayer) {
             d->pendingLayer = q.layer;
+            drainedLayer = true;
 #ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
             if (q.fire) d->activeFire = q.fire;
             if (q.samples) d->activeSamples = q.samples;
@@ -725,6 +755,10 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
         rd++;
     }
     d->read.store(rd, std::memory_order_release);
+    if (drainedLayer) {
+        d->layerStructuralChanged = !d->layerReady ||
+            structuralLayerKey(d->pendingLayer.config) != structuralLayerKey(d->layer.prepared.config);
+    }
 
     auto &t = d->target;
     auto &c = d->cur;
@@ -743,6 +777,7 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
 
     if (d->layerMode) {
         const double fadeStep = 1.0 / (d->fs * 0.12);
+        bool structuralChanged = d->layerStructuralChanged;
         for (uint32_t i = 0; i < frames; i++) {
             c.volume += (std::clamp(t.volume, 0.0f, 1.0f) - c.volume) * smooth;
             bool playing = t.playing && !d->finished.load(std::memory_order_relaxed);
@@ -759,8 +794,6 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
             const double sampleTime = d->phase;
             d->phase += 1.0 / d->fs;
 
-            const bool structuralChanged = !d->layerReady ||
-                structuralLayerKey(d->pendingLayer.config) != structuralLayerKey(d->layer.prepared.config);
             if (!structuralChanged) {
                 d->targetPresentationGain = d->pendingLayer.presentationGain;
                 d->activePresentationGain += (d->targetPresentationGain - d->activePresentationGain) * smooth;
@@ -774,6 +807,8 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
 #endif
                 d->activePresentationGain = d->targetPresentationGain = d->pendingLayer.presentationGain;
                 d->layerReady = true;
+                structuralChanged = false;
+                d->layerStructuralChanged = false;
             }
             const double blend = d->layerFade * d->layerFade * (3 - 2 * d->layerFade);
 #ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
@@ -875,9 +910,14 @@ void noise_render_surround(
     float *l, float *r, float *c, float *lfe,
     float *ls, float *rs, float *lb, float *rb,
     uint32_t frames, int direction) {
-    if (!d || !l || !r || !c || !lfe || !ls || !rs || !lb || !rb) return;
-    noise_render(d, l, nullptr, frames);
     float *channels[8] = {l, r, c, lfe, ls, rs, lb, rb};
+    if (!d || !l || !r || !c || !lfe || !ls || !rs || !lb || !rb) {
+        for (float *ch : channels) {
+            if (ch) std::fill_n(ch, frames, 0.0f);
+        }
+        return;
+    }
+    noise_render(d, l, nullptr, frames);
     const double base[6] = {-90, 90, 0, 180, -150, 150};
     // Pan only between neighboring speakers. A stationary rear source must
     // not leak into the side speaker and blur the side/rear comparison.
@@ -918,9 +958,14 @@ void noise_render_spatial(
     float *ls, float *rs, float *lb, float *rb,
     float *up, float *down,
     uint32_t frames, int direction) {
-    if (!d || !l || !r || !c || !lfe || !ls || !rs || !lb || !rb || !up || !down) return;
-    noise_render(d, l, nullptr, frames);
     float *channels[10] = {l, r, c, lfe, ls, rs, lb, rb, up, down};
+    if (!d || !l || !r || !c || !lfe || !ls || !rs || !lb || !rb || !up || !down) {
+        for (float *ch : channels) {
+            if (ch) std::fill_n(ch, frames, 0.0f);
+        }
+        return;
+    }
+    noise_render(d, l, nullptr, frames);
     const double base[8] = {-30, 30, 0, 180, 0, 0, -150, 150};
     const double angles[8] = {-150, -90, -30, 0, 30, 90, 150, 210};
     const int indices[8] = {6, 4, 0, 2, 1, 5, 7, 6};

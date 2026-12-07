@@ -340,6 +340,15 @@ import NoiseDSP
             try require(ScenePreferences.load().scene == .veil && ScenePreferences.load().timer == 0,
                         "Invalid scene data falls back safely")
 
+            defaults.set(
+                Data("{\"scene\":\"unknown\",\"timer\":60,\"headTracking\":false,\"controlsByScene\":{\"cabin\":{\"primary\":0.75,\"secondary\":0.25}}}".utf8),
+                forKey: ScenePreferences.key
+            )
+            let lenient = ScenePreferences.load()
+            try require(lenient.scene == .veil && lenient.timer == 60 && lenient.headTracking == false &&
+                        abs(lenient.controls(for: .cabin).primary - 0.75) < 1e-9,
+                        "Unknown scene must fall back leniently without resetting timer, head tracking, or controls")
+
             try checkGeometry()
             try checkLiveKnobMorphingAndMotion()
             try checkVariableEmitters()

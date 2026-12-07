@@ -71,6 +71,20 @@ struct PlaySoundscapeIntent: AudioPlaybackIntent {
     }
 }
 
+struct PlayStillIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Play Still"
+    static var description = IntentDescription("Start playing your active Still soundscape.")
+    static var openAppWhenRun: Bool = false
+
+    @MainActor func perform() async throws -> some IntentResult {
+        let model = AudioModel.shared
+        if !model.playing {
+            model.play()
+        }
+        return .result()
+    }
+}
+
 struct PauseStillIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Pause Still"
     static var description = IntentDescription("Gently fade out and pause Still.")
@@ -113,10 +127,18 @@ struct StillShortcuts: AppShortcutsProvider {
             systemImageName: "aqi.medium"
         )
         AppShortcut(
+            intent: PlayStillIntent(),
+            phrases: [
+                "Play \(.applicationName)",
+                "Start \(.applicationName)"
+            ],
+            shortTitle: "Play Still",
+            systemImageName: "play.fill"
+        )
+        AppShortcut(
             intent: ToggleStillIntent(),
             phrases: [
-                "Toggle \(.applicationName)",
-                "Start \(.applicationName)"
+                "Toggle \(.applicationName)"
             ],
             shortTitle: "Toggle Still",
             systemImageName: "playpause.fill"

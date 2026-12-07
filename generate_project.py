@@ -1,12 +1,17 @@
 """Dependency-free declarative Xcode project generator. Run with Python 3.
-Source of truth: this specification plus Sources/. Never hand-edit the pbxproj.
+Source of truth: this specification plus Sources/ (version numbers read from macOS-Info.plist).
+Never hand-edit the pbxproj.
 """
 from pathlib import Path
-import argparse,hashlib,json
+import argparse,hashlib,json,plistlib
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--spatial-capabilities', action='store_true', help='Request paid-team spatial profile/head-pose capabilities')
 spatial=parser.parse_args().spatial_capabilities
 ROOT=Path(__file__).resolve().parent
+with (ROOT/'macOS-Info.plist').open('rb') as f:
+    _macos_info=plistlib.load(f)
+MARKETING_VERSION=str(_macos_info['CFBundleShortVersionString'])
+CURRENT_PROJECT_VERSION=str(_macos_info['CFBundleVersion'])
 objects={}
 def uid(s):return hashlib.sha1(s.encode()).hexdigest()[:24].upper()
 def q(s):return json.dumps(str(s))
@@ -76,8 +81,8 @@ if has_widgets:
             'SWIFT_OPTIMIZATION_LEVEL':'-O' if conf=='Release' else '-Onone',
             'ENABLE_USER_SCRIPT_SANDBOXING':'YES',
             'DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym' if conf=='Release' else 'dwarf',
-            'MARKETING_VERSION':'1.0',
-            'CURRENT_PROJECT_VERSION':'3',
+            'MARKETING_VERSION':MARKETING_VERSION,
+            'CURRENT_PROJECT_VERSION':CURRENT_PROJECT_VERSION,
         }
         wtext=' '.join(f'{k} = {q(v)};' for k,v in wsettings.items())
         wconfigs.append(obj('widgetconfig'+conf,f'isa = XCBuildConfiguration; buildSettings = {{ {wtext} }}; name = {conf};'))
@@ -94,7 +99,7 @@ resources=obj('resources',f'isa = PBXResourcesBuildPhase; buildActionMask = 2147
 
 configs=[];projconfigs=[]
 for conf in ('Debug','Release'):
-    settings={'PRODUCT_NAME':'Still','PRODUCT_BUNDLE_IDENTIFIER':'$(STILL_APP_BUNDLE_IDENTIFIER)','IPHONEOS_DEPLOYMENT_TARGET':'17.0','SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','TARGETED_DEVICE_FAMILY':'1,2','SWIFT_VERSION':'5.0','CLANG_CXX_LANGUAGE_STANDARD':'c++17','INFOPLIST_FILE':'iOS-Info.plist','ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','SWIFT_INCLUDE_PATHS':'$(SRCROOT)/Sources/NoiseDSP/include','HEADER_SEARCH_PATHS':'"$(SRCROOT)/Sources/NoiseDSP/include"','GCC_C_LANGUAGE_STANDARD':'c11','CODE_SIGN_STYLE':'Automatic','CODE_SIGN_ENTITLEMENTS':'Still.entitlements' if spatial else '', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'$(inherited) STILL_SPATIAL_CAPABILITIES' if spatial else '$(inherited)','SWIFT_OPTIMIZATION_LEVEL':'-O' if conf=='Release' else '-Onone','GCC_OPTIMIZATION_LEVEL':'3' if conf=='Release' else '0','ENABLE_USER_SCRIPT_SANDBOXING':'YES','DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym' if conf=='Release' else 'dwarf','MARKETING_VERSION':'1.0','CURRENT_PROJECT_VERSION':'3'}
+    settings={'PRODUCT_NAME':'Still','PRODUCT_BUNDLE_IDENTIFIER':'$(STILL_APP_BUNDLE_IDENTIFIER)','IPHONEOS_DEPLOYMENT_TARGET':'17.0','SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','TARGETED_DEVICE_FAMILY':'1,2','SWIFT_VERSION':'5.0','CLANG_CXX_LANGUAGE_STANDARD':'c++17','INFOPLIST_FILE':'iOS-Info.plist','ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','SWIFT_INCLUDE_PATHS':'$(SRCROOT)/Sources/NoiseDSP/include','HEADER_SEARCH_PATHS':'"$(SRCROOT)/Sources/NoiseDSP/include"','GCC_C_LANGUAGE_STANDARD':'c11','CODE_SIGN_STYLE':'Automatic','CODE_SIGN_ENTITLEMENTS':'Still.entitlements' if spatial else '', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'$(inherited) STILL_SPATIAL_CAPABILITIES' if spatial else '$(inherited)','SWIFT_OPTIMIZATION_LEVEL':'-O' if conf=='Release' else '-Onone','GCC_OPTIMIZATION_LEVEL':'3' if conf=='Release' else '0','GCC_PREPROCESSOR_DEFINITIONS':'$(inherited) NDEBUG=1' if conf=='Release' else '$(inherited)','ENABLE_USER_SCRIPT_SANDBOXING':'YES','DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym' if conf=='Release' else 'dwarf','MARKETING_VERSION':MARKETING_VERSION,'CURRENT_PROJECT_VERSION':CURRENT_PROJECT_VERSION}
     text=' '.join(f'{k} = {q(v)};' for k,v in settings.items())
     configs.append(obj('target'+conf,f'isa = XCBuildConfiguration; buildSettings = {{ {text} }}; name = {conf};'))
     projconfigs.append(obj('project'+conf,f'isa = XCBuildConfiguration; buildSettings = {{ CLANG_ENABLE_MODULES = YES; STILL_APP_BUNDLE_IDENTIFIER = "local.still.noise"; }}; name = {conf};'))

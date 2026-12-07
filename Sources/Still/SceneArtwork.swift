@@ -1,5 +1,10 @@
 import SwiftUI
 import MediaPlayer
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 
 // Scene-specific Light & Dark Mode color palettes and procedural vector/Canvas artwork.
 // Each scene owns a distinct atmospheric palette and visual mechanism tied directly to
@@ -691,11 +696,25 @@ struct SceneHeroArtwork: View {
         renderer.scale = 1.0
         #if os(iOS)
         guard let image = renderer.uiImage else { return nil }
+        let artwork = makeArtwork(image: image)
         #else
-        guard let image = renderer.nsImage else { return nil }
+        guard let cgImage = renderer.cgImage else { return nil }
+        let size = CGSize(width: cgImage.width, height: cgImage.height)
+        let artwork = makeArtwork(cgImage: cgImage, size: size)
         #endif
-        let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
         cache[scene] = artwork
         return artwork
     }
+
+    // Built in a nonisolated helper so MPMediaItemArtwork's handler closure does not
+    // inherit @MainActor isolation when MediaPlayer invokes it off-main in Swift 6.
+    #if os(iOS)
+    private nonisolated static func makeArtwork(image: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+    }
+    #else
+    private nonisolated static func makeArtwork(cgImage: CGImage, size: CGSize) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: size) { _ in NSImage(cgImage: cgImage, size: size) }
+    }
+    #endif
 }

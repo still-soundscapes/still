@@ -1,0 +1,443 @@
+import AppKit
+import AVFoundation
+import MediaPlayer
+import NoiseDSP
+
+// Deterministic unit & lifecycle tests for AudioModel, SpatialAudioEngine, and ScenePreferences.
+// Exercises play(), pause(), syncTimers(), pollPlaybackStatus(), outputRouteChanged(),
+// rebuildIfNeeded(), setBackgrounded(), Now Playing, debounced persistence, and error handling.
+@main struct AudioLifecycle {
+    static func require(_ condition: Bool, _ message: String) throws {
+        if !condition {
+            throw NSError(domain: "Still.AudioLifecycle", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+    }
+
+    @MainActor static func makeOfflineModel(timer: Int = 0, scene: SoundScene = .veil) -> AudioModel {
+        let model = AudioModel()
+        model.testOfflineSampleRate = 48000
+        model.enableLifecycleInOfflineMode = true
+        model.preferences = ScenePreferences(scene: scene, timer: timer)
+        return model
+    }
+
+    static func rms(of buffer: AVAudioPCMBuffer) -> Double {
+        let frames = Int(buffer.frameLength)
+        guard frames > 0, let channels = buffer.floatChannelData else { return 0 }
+        var energy = 0.0
+        for ch in 0..<Int(buffer.format.channelCount) {
+            for f in 0..<frames {
+                let v = Double(channels[ch][f])
+                energy += v * v
+            }
+        }
+        return sqrt(energy / Double(frames * Int(buffer.format.channelCount)))
+    }
+
+    // H1: Expired sleep timer + route/device rebuild must NOT cause silent first Play or auto-pause.
+    @MainActor static func testH1ExpiredTimerRebuild() throws {
+        // Case A: pollPlaybackStatus pauses after expiry, then route change rebuilds.
+        do {
+            let model = makeOfflineModel(timer: 1)
+            defer { model.tearDown() }
+            model.play()
+            try require(model.playing, "H1-A: initial play must succeed")
+
+            // Render past the 60 s timer (2880 * 1024 / 48000 = 61.44 s).
+            for _ in 0..<2880 { _ = try model.renderOffline() }
+            model.pollPlaybackStatus()
+            try require(!model.playing && model.remaining == 0, "H1-A: poll must pause at timer expiry")
+
+            model.outputRouteChanged()
+            try require(!model.playing, "H1-A: route change stays paused")
+
+            model.play()
+            try require(model.playing, "H1-A: first Play after expired timer + route rebuild must start")
+            try require(model.remaining >= 59.0, "H1-A: remaining must reset to full timer (got \(model.remaining))")
+
+            var maxRMS = 0.0
+            for _ in 0..<48 {
+                let buf = try model.renderOffline()
+                maxRMS = max(maxRMS, rms(of: buf))
+            }
+            try require(maxRMS > 0.001, "H1-A: first Play after expired timer + rebuild was silent (rms=\(maxRMS))")
+
+            model.pollPlaybackStatus()
+            try require(model.playing, "H1-A: poll after restart must NOT auto-pause")
+            try require(model.remaining > 55.0, "H1-A: restarted timer must count down from full duration (got \(model.remaining))")
+        }
+
+        // Case B: route change fires directly after timer finishes before pollPlaybackStatus runs.
+        do {
+            let model = makeOfflineModel(timer: 1)
+            defer { model.tearDown() }
+            model.play()
+            for _ in 0..<2880 { _ = try model.renderOffline() }
+
+            model.outputRouteChanged()
+            try require(!model.playing, "H1-B: route change pauses")
+
+            model.play()
+            try require(model.playing && model.remaining >= 59.0, "H1-B: Play after expiry + direct route change must reset timer")
+
+            var maxRMS = 0.0
+            for _ in 0..<48 {
+                let buf = try model.renderOffline()
+                maxRMS = max(maxRMS, rms(of: buf))
+            }
+            try require(maxRMS > 0.001, "H1-B: Play must be audible (rms=\(maxRMS))")
+            model.pollPlaybackStatus()
+            try require(model.playing, "H1-B: poll must not auto-pause")
+        }
+
+        print("PASS H1 expired timer + route rebuild Play produces audio without auto-pause")
+    }
+
+    // M-R1: A configuration/route rebuild in the window between timer expiry and the next poll
+    // must transition to paused instead of silently restarting a new full sleep timer.
+    @MainActor static func testMR1ExpiredRebuildWhilePlayingDoesNotRestart() throws {
+        let model = makeOfflineModel(timer: 1)
+        defer { model.tearDown() }
+
+        model.play()
+        try require(model.playing, "M-R1: initial play must succeed")
+
+        // Render past the 60 s timer WITHOUT polling, so model.playing is still true.
+        for _ in 0..<2880 { _ = try model.renderOffline() }
+        try require(model.playing, "M-R1: model.playing still true before poll")
+
+        // Simulate AVAudioEngineConfigurationChange / iosHardwareFormatChanged rebuild.
+        model.rebuildIfNeeded()
+        try require(!model.playing, "M-R1: rebuild after expiry must pause instead of restarting")
+        try require(!model.spatialRenderingActive && model.audioEngine.engine == nil,
+                    "M-R1: rebuild after expiry must leave engine torn down and silent")
+        try require(model.remaining == 0, "M-R1: remaining must be 0 after expiry rebuild")
+        try require(!model.hasCountdownTimer && model.countdownTimerMode == 0 && model.movementTimerInterval == 0,
+                    "M-R1: timers must be stopped after expiry rebuild")
+        let rate = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double
+        try require(rate == 0.0, "M-R1: Now Playing must reflect paused state (rate=\(String(describing: rate)))")
+
+        // Explicit user Play afterwards must start a fresh full timer and produce sound.
+        model.play()
+        try require(model.playing && model.remaining >= 59.0,
+                    "M-R1: explicit Play after expiry rebuild must reset to full timer (remaining=\(model.remaining))")
+        var maxRMS = 0.0
+        for _ in 0..<48 {
+            maxRMS = max(maxRMS, rms(of: try model.renderOffline()))
+        }
+        try require(maxRMS > 0.001, "M-R1: explicit Play must be audible (rms=\(maxRMS))")
+        model.pollPlaybackStatus()
+        try require(model.playing && model.remaining > 55.0, "M-R1: fresh timer must continue playing")
+
+        print("PASS M-R1 rebuild in pre-poll expiry window pauses cleanly; subsequent Play starts fresh full timer")
+    }
+
+    // M1: Switching timer to "Keep playing" while playing must invalidate the 1 Hz poll.
+    @MainActor static func testM1KeepPlayingStopsCountdownTimer() throws {
+        let model = makeOfflineModel(timer: 15)
+        defer { model.tearDown() }
+
+        model.play()
+        try require(model.hasCountdownTimer && model.countdownTimerMode == 1,
+                    "M1: foreground timed playback must schedule 1 Hz poll")
+
+        model.setTimer(0)
+        try require(model.playing, "M1: switching to Keep playing must keep playing")
+        try require(!model.hasCountdownTimer && model.countdownTimerMode == 0,
+                    "M1: switching to Keep playing must invalidate 1 Hz countdown timer")
+
+        // Also verify background one-shot -> Keep playing -> timed transition.
+        model.setBackgrounded(true)
+        model.setTimer(15)
+        try require(model.hasCountdownTimer && model.countdownTimerMode == 2,
+                    "M1: background timed playback must schedule one-shot")
+        try require(abs((model.countdownOneShotDelay ?? 0) - 901.0) < 2.0,
+                    "M1: background 15m one-shot delay expected ~901s, got \(String(describing: model.countdownOneShotDelay))")
+
+        model.setTimer(30)
+        try require(model.hasCountdownTimer && model.countdownTimerMode == 2,
+                    "M1: changing background timer 15m->30m must keep one-shot mode")
+        try require(abs((model.countdownOneShotDelay ?? 0) - 1801.0) < 2.0,
+                    "M1: background 30m one-shot delay expected ~1801s, got \(String(describing: model.countdownOneShotDelay))")
+
+        model.setTimer(0)
+        try require(!model.hasCountdownTimer && model.countdownTimerMode == 0,
+                    "M1: background Keep playing must invalidate one-shot timer")
+
+        print("PASS M1 switching to Keep playing invalidates countdown timer in foreground & background")
+    }
+
+    // M2: Background one-shot must use fresh DSP remaining, and pause() must refresh remaining.
+    @MainActor static func testM2BackgroundOneShotRefreshesRemaining() throws {
+        let model = makeOfflineModel(timer: 1)
+        defer { model.tearDown() }
+
+        model.play()
+        model.setBackgrounded(true)
+        try require(model.countdownTimerMode == 2, "M2: entered background one-shot mode")
+        try require(abs((model.countdownOneShotDelay ?? 0) - 61.0) < 1.5,
+                    "M2: initial one-shot should be ~61s")
+
+        // Render 20 seconds of audio while backgrounded (938 * 1024 / 48000 ≈ 20.01 s).
+        for _ in 0..<938 { _ = try model.renderOffline() }
+
+        // Pause from lock screen: remaining must refresh from DSP (~40 s), not stay stale at 60 s.
+        model.pause(immediate: true)
+        try require(model.remaining > 38.0 && model.remaining < 42.0,
+                    "M2: pause() must refresh remaining from DSP (~40s), got \(model.remaining)")
+        try require(!model.hasCountdownTimer && model.countdownTimerMode == 0,
+                    "M2: pause must clear countdown timer")
+
+        // Resume while still backgrounded: one-shot must schedule ~41 s, NOT stale 61 s.
+        model.play()
+        try require(model.countdownTimerMode == 2, "M2: resumed in background one-shot mode")
+        let resumedDelay = model.countdownOneShotDelay ?? 0
+        try require(resumedDelay > 39.0 && resumedDelay < 43.0,
+                    "M2: resumed one-shot fireIn must use fresh remaining (~41s), got \(resumedDelay)")
+
+        // Transition to foreground, render 10 s without polling so Swift `remaining` stays stale,
+        // then enter background: syncTimers() must refresh directly from DSP before computing fireIn.
+        model.setBackgrounded(false)
+        let staleBeforeBackground = model.remaining
+        for _ in 0..<469 { _ = try model.renderOffline() }
+        try require(abs(model.remaining - staleBeforeBackground) < 1e-6,
+                    "M2: remaining should still be stale before entering background")
+        model.setBackgrounded(true)
+        let secondDelay = model.countdownOneShotDelay ?? 0
+        try require(secondDelay > 29.0 && secondDelay < 33.0,
+                    "M2: entering background must compute fireIn from fresh DSP (~31s), got \(secondDelay)")
+
+        print("PASS M2 pause() and background one-shot refresh remaining from DSP (\(resumedDelay)s, \(secondDelay)s)")
+    }
+
+    // M3: Starting in background (Siri/Shortcuts/Control Center) must sync isBackgrounded in play().
+    @MainActor static func testM3BackgroundLaunchOptimization() throws {
+        let model = makeOfflineModel(timer: 15)
+        defer { model.tearDown() }
+
+        // Simulate app launched straight into background without didEnterBackgroundNotification.
+        model.backgroundStateProvider = { true }
+        model.play()
+
+        try require(model.countdownTimerMode == 2,
+                    "M3: background play() must use one-shot countdown (mode 2), got \(model.countdownTimerMode)")
+        try require(abs(model.movementTimerInterval - (1.0 / 6.0)) < 1e-6,
+                    "M3: background play() must use 6 Hz motion timer, got \(model.movementTimerInterval)")
+
+        // Render 10 seconds offline, then transition to foreground.
+        for _ in 0..<469 { _ = try model.renderOffline() }
+        model.backgroundStateProvider = { false }
+        model.setBackgrounded(false)
+        try require(model.countdownTimerMode == 1, "M3: foreground must switch to 1 Hz countdown")
+        try require(abs(model.movementTimerInterval - (1.0 / 15.0)) < 1e-6, "M3: foreground must switch to 15 Hz motion")
+        try require(model.remaining < 892.0 && model.remaining > 888.0,
+                    "M3: returning to foreground must refresh remaining (~890s), got \(model.remaining)")
+
+        // Calling setBackgrounded(false) again while already foreground must still refresh remaining (no early-return skip).
+        for _ in 0..<469 { _ = try model.renderOffline() }
+        model.setBackgrounded(false)
+        try require(model.remaining < 882.0 && model.remaining > 878.0,
+                    "M3: setBackgrounded(false) must still poll remaining even if already false (got \(model.remaining))")
+
+        print("PASS M3 background launch syncs one-shot/6Hz timers and foreground refresh")
+    }
+
+    // M4: Init seeds outputDeviceID without route-change pause and does NOT claim Now Playing before play().
+    @MainActor static func testM4NoNowPlayingBeforePlay() throws {
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = nil
+        #if os(macOS)
+        center.playbackState = .stopped
+        #endif
+
+        let model = makeOfflineModel(timer: 15)
+        defer { model.tearDown() }
+
+        try require(!model.hasClaimedNowPlaying, "M4: init must not claim Now Playing")
+        try require(center.nowPlayingInfo == nil, "M4: init must not set nowPlayingInfo")
+        try require(!model.audioEngine.queryOutputRoute().deviceChanged,
+                    "M4: outputDeviceID must be seeded during init so first query reports no change")
+
+        // Changing scene/timer or receiving route change before ever playing must still not claim Now Playing.
+        model.preferences.scene = .cabin
+        model.setTimer(30)
+        model.outputRouteChanged()
+        try require(!model.hasClaimedNowPlaying && center.nowPlayingInfo == nil,
+                    "M4: pre-play preference/route changes must not claim Now Playing")
+
+        // First real Play claims Now Playing.
+        model.play()
+        try require(model.hasClaimedNowPlaying, "M4: play() must claim Now Playing")
+        try require(center.nowPlayingInfo != nil, "M4: play() must publish nowPlayingInfo")
+
+        print("PASS M4 outputDeviceID seeded on init and Now Playing unclaimed until first Play")
+    }
+
+    // L5: Slider drags debounce UserDefaults persistence (~300 ms) and flush on pause/background.
+    @MainActor static func testL5DebouncedPreferencesPersistence() async throws {
+        let model = makeOfflineModel(timer: 0, scene: .veil)
+        defer { model.tearDown() }
+        model.preferences = ScenePreferences(scene: .veil, controls: [.veil: SceneControls(primary: 0.5, secondary: 0.5)])
+        model.flushPreferences()
+
+        // Ensure baseline is stored in UserDefaults.
+        model.preferences.scene = .cabin
+        model.preferences.scene = .veil
+        let baseline = ScenePreferences.load()
+        try require(abs(baseline.activeControls.primary - 0.5) < 1e-9, "L5: baseline persisted")
+
+        // Rapid slider drag updates must NOT synchronously write UserDefaults, while updating live emitters.
+        let emittersBefore = model.sceneEmitters
+        for step in 1...10 {
+            model.preferences.activeControls.primary = Double(step) * 0.095
+        }
+        try require(model.pendingPreferencesPersist, "L5: slider drag must defer persistence")
+        let stillBaseline = ScenePreferences.load()
+        try require(abs(stillBaseline.activeControls.primary - 0.5) < 1e-9,
+                    "L5: slider drag must debounce UserDefaults writes instead of writing synchronously")
+        try require(emittersBefore.first?.generator.presentationDB != model.sceneEmitters.first?.generator.presentationDB,
+                    "L5: live audio emitters must update immediately during slider drag")
+
+        // Pausing flushes pending preference edits immediately.
+        model.pause(immediate: true)
+        try require(!model.pendingPreferencesPersist, "L5: pause() must flush pending preferences")
+        let afterPause = ScenePreferences.load()
+        try require(abs(afterPause.activeControls.primary - 0.95) < 1e-9,
+                    "L5: flushed primary value must be 0.95, got \(afterPause.activeControls.primary)")
+
+        // Backgrounding also flushes pending preference edits immediately.
+        model.preferences.activeControls.secondary = 0.22
+        try require(model.pendingPreferencesPersist, "L5: secondary drag must defer persistence")
+        model.setBackgrounded(true)
+        try require(!model.pendingPreferencesPersist, "L5: setBackgrounded(true) must flush pending preferences")
+        try require(abs(ScenePreferences.load().activeControls.secondary - 0.22) < 1e-9,
+                    "L5: background flush must persist 0.22")
+
+        // Natural ~300 ms debounce timer persists without explicit flush.
+        model.preferences.activeControls.secondary = 0.84
+        try require(model.pendingPreferencesPersist, "L5: drag schedules debounce timer")
+        try await Task.sleep(nanoseconds: 450_000_000)
+        try require(!model.pendingPreferencesPersist, "L5: debounce timer must flush after ~300 ms")
+        try require(abs(ScenePreferences.load().activeControls.secondary - 0.84) < 1e-9,
+                    "L5: debounced write must persist 0.84")
+
+        print("PASS L5 slider drags debounce UserDefaults writes with immediate live audio and lifecycle flush")
+    }
+
+    // L8: Localized error strings and distinct alert titles for start failure vs media reset.
+    @MainActor static func testL8LocalizedErrorsAndTitles() throws {
+        let model = makeOfflineModel()
+        defer { model.tearDown() }
+
+        // Force start failure via invalid offline sample rate.
+        model.testOfflineSampleRate = -1
+        model.play()
+        try require(!model.playing, "L8: invalid sample rate must fail play")
+        try require(model.activeError == .startFailed, "L8: expected .startFailed")
+        try require(model.errorTitle == String(localized: "Audio couldn’t start"),
+                    "L8: unexpected start-failure title: \(model.errorTitle)")
+        try require(model.error == String(localized: "Check your headphones or output device, then press Play again."),
+                    "L8: unexpected start-failure message: \(String(describing: model.error))")
+
+        // Media services reset produces distinct alert title & message.
+        model.triggerResetMediaForTesting()
+        try require(model.activeError == .mediaReset, "L8: expected .mediaReset")
+        try require(model.errorTitle == String(localized: "Audio paused"),
+                    "L8: unexpected media-reset title: \(model.errorTitle)")
+        try require(model.error == String(localized: "Audio restarted on your device. Press Play to continue."),
+                    "L8: unexpected media-reset message: \(String(describing: model.error))")
+
+        model.error = nil
+        try require(model.error == nil && model.activeError == nil, "L8: clearing error must clear activeError")
+
+        print("PASS L8 localized errors and distinct start-failure vs media-reset titles")
+    }
+
+    // L9: Now Playing artwork renders asynchronously AFTER engine.start() and caches per scene.
+    @MainActor static func testL9AsyncArtworkAfterStart() async throws {
+        let model = makeOfflineModel(scene: .veil)
+        defer { model.tearDown() }
+
+        var callCount = 0
+        var engineRunningAtRender = false
+        model.nowPlayingArtworkProvider = { _ in
+            callCount += 1
+            engineRunningAtRender = model.audioEngine.isRunning
+            let size = NSSize(width: 16, height: 16)
+            return MPMediaItemArtwork(boundsSize: size) { _ in NSImage(size: size) }
+        }
+
+        model.play()
+        try require(model.playing && model.audioEngine.isRunning, "L9: engine must be running after play()")
+        try require(callCount == 0, "L9: artwork provider must NOT run synchronously during play()/engine.start()")
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try require(callCount == 1, "L9: artwork provider must run asynchronously after start (calls=\(callCount))")
+        try require(engineRunningAtRender, "L9: engine must already be running when artwork renders")
+
+        // Pause and play same scene again: served from cache without invoking provider again.
+        model.pause(immediate: true)
+        model.play()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try require(callCount == 1, "L9: cached artwork must be reused without re-rendering (calls=\(callCount))")
+
+        print("PASS L9 artwork renders asynchronously after engine.start() and caches per scene")
+    }
+
+    // Nits: h:mm:ss countdown formatting >= 60 min & lenient ScenePreferences decode.
+    @MainActor static func testNitsCountdownAndLenientPrefs() throws {
+        try require(AudioModel.formatCountdown(0) == "0:00", "Countdown 0s")
+        try require(AudioModel.formatCountdown(59) == "0:59", "Countdown 59s")
+        try require(AudioModel.formatCountdown(900) == "15:00", "Countdown 15m")
+        try require(AudioModel.formatCountdown(3599) == "59:59", "Countdown 59m59s")
+        try require(AudioModel.formatCountdown(3600) == "1:00:00", "Countdown 60m")
+        try require(AudioModel.formatCountdown(3661) == "1:01:01", "Countdown 1h1m1s")
+        try require(AudioModel.formatCountdown(28800) == "8:00:00", "Countdown 8h")
+
+        let model = makeOfflineModel(timer: 480)
+        defer { model.tearDown() }
+        try require(model.countdown.contains("8:00:00") && !model.countdown.contains("480:00"),
+                    "480m countdown must use h:mm:ss, got: \(model.countdown)")
+
+        // Lenient ScenePreferences decode: unknown scene falls back to .veil while preserving all other fields.
+        let json = """
+        {"scene":"future_thunder","timer":60,"headTracking":false,"controlsByScene":{"cabin":{"primary":0.8,"secondary":0.2}}}
+        """
+        UserDefaults.standard.set(Data(json.utf8), forKey: ScenePreferences.key)
+        let decoded = ScenePreferences.load()
+        try require(decoded.scene == .veil, "Lenient decode: unknown scene must fall back to .veil")
+        try require(decoded.timer == 60, "Lenient decode: timer must be preserved (got \(decoded.timer))")
+        try require(decoded.headTracking == false, "Lenient decode: headTracking must be preserved")
+        try require(abs(decoded.controls(for: .cabin).primary - 0.8) < 1e-9 &&
+                    abs(decoded.controls(for: .cabin).secondary - 0.2) < 1e-9,
+                    "Lenient decode: per-scene controls must be preserved")
+
+        print("PASS countdown h:mm:ss formatting and lenient ScenePreferences decode")
+    }
+
+    @MainActor static func main() async throws {
+        let defaults = UserDefaults.standard
+        let saved = defaults.data(forKey: ScenePreferences.key)
+        let center = MPNowPlayingInfoCenter.default()
+        defer {
+            if let saved { defaults.set(saved, forKey: ScenePreferences.key) }
+            else { defaults.removeObject(forKey: ScenePreferences.key) }
+            center.nowPlayingInfo = nil
+            #if os(macOS)
+            center.playbackState = .stopped
+            #endif
+        }
+
+        try testH1ExpiredTimerRebuild()
+        try testMR1ExpiredRebuildWhilePlayingDoesNotRestart()
+        try testM1KeepPlayingStopsCountdownTimer()
+        try testM2BackgroundOneShotRefreshesRemaining()
+        try testM3BackgroundLaunchOptimization()
+        try testM4NoNowPlayingBeforePlay()
+        try await testL5DebouncedPreferencesPersistence()
+        try testL8LocalizedErrorsAndTitles()
+        try await testL9AsyncArtworkAfterStart()
+        try testNitsCountdownAndLenientPrefs()
+        print("PASS AudioLifecycle suite")
+    }
+}

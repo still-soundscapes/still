@@ -232,6 +232,57 @@ void sceneTests() {
   noise_destroy(x);noise_destroy(y);
   std::cout<<"PASS Poisson spectral drift: deterministic/block-invariant, spectral spread="<<spread<<" dB\n";
  }
+ // High-cutoff spectral drift must never pass inverted bounds to std::clamp (e.g. lowHz=12000, drift=2 oct at 44.1 kHz).
+ {
+  for(auto cfg : std::vector<std::tuple<double,double,double>>{{44100.,12000.,18000.},{8000.,3000.,3500.}}) {
+   const double sr=std::get<0>(cfg);
+   NoiseLayer layer{};
+   layer.excitation=0;layer.exponent=0.5;
+   layer.lowHz=std::get<1>(cfg);layer.highHz=std::get<2>(cfg);
+   layer.spectralDriftRate=5.0;layer.spectralDriftOctaves=2.0;
+   for(uint64_t seed=1;seed<=8;seed++) {
+    auto x=noise_create(sr,seed),y=noise_create(sr,seed);
+    assert(noise_submit_layer(x,p,layer));assert(noise_submit_layer(y,p,layer));
+    const uint32_t m=8192;
+    std::vector<float> u(m),v(m);
+    for(int block=0;block<6;block++) {
+     noise_render(x,u.data(),nullptr,m);
+     for(uint32_t i=0;i<m;i+=256)noise_render(y,v.data()+i,nullptr,256);
+     assert(u==v);
+     for(float s:u)assert(std::isfinite(s)&&std::abs(s)<=.95);
+    }
+    noise_destroy(x);noise_destroy(y);
+   }
+  }
+  std::cout<<"PASS high-cutoff spectral drift clamp safety (44.1 kHz lowHz=12000, 2 octaves)\n";
+ }
+ // Cached structural-change state must stay bit-for-bit block-invariant across mid-block crossfades.
+ {
+  const double sr=48000;
+  NoiseLayer layerA{};layerA.excitation=0;layerA.exponent=1.0;layerA.lowHz=80;layerA.highHz=8000;layerA.presentationDB=0;
+  NoiseLayer layerB=layerA;layerB.exponent=2.0;layerB.lowHz=200;layerB.presentationDB=-3;
+  auto x=noise_create(sr,901),y=noise_create(sr,901);
+  assert(noise_submit_layer(x,p,layerA));assert(noise_submit_layer(y,p,layerA));
+  std::vector<float> u(16384),v(16384);
+  noise_render(x,u.data(),nullptr,16384);
+  for(uint32_t i=0;i<16384;i+=256)noise_render(y,v.data()+i,nullptr,256);
+  assert(u==v);
+  // Structural switch completes its 120 ms (~5760 sample) fade-out + re-init + fade-in mid-block.
+  assert(noise_submit_layer(x,p,layerB));assert(noise_submit_layer(y,p,layerB));
+  noise_render(x,u.data(),nullptr,16384);
+  for(uint32_t i=0;i<16384;i+=256)noise_render(y,v.data()+i,nullptr,256);
+  assert(u==v);
+  // Presentation-only trim change right after structural switch stays block-invariant and audible.
+  layerB.presentationDB=-6;
+  assert(noise_submit_layer(x,p,layerB));assert(noise_submit_layer(y,p,layerB));
+  noise_render(x,u.data(),nullptr,16384);
+  for(uint32_t i=0;i<16384;i+=256)noise_render(y,v.data()+i,nullptr,256);
+  assert(u==v);
+  double energy=0;for(float s:u)energy+=s*s;
+  assert(energy>1e-4);
+  noise_destroy(x);noise_destroy(y);
+  std::cout<<"PASS cached structural-change crossfade block-invariance\n";
+ }
 }
 int main(){
  sceneTests();
@@ -362,6 +413,21 @@ int main(){
   std::fill(zr.begin(), zr.end(), 1.0f);
   noise_render(stable, nullptr, zr.data(), 16);
   for(int i=0;i<16;i++)assert(zr[i]==0.0f);
+  // Legacy surround/spatial renderers must zero non-null outputs on null dsp or null channel pointer.
+  {
+   std::vector<std::vector<float>> ch8(8, std::vector<float>(16, 1.0f));
+   noise_render_surround(nullptr, ch8[0].data(), ch8[1].data(), ch8[2].data(), ch8[3].data(), ch8[4].data(), ch8[5].data(), ch8[6].data(), ch8[7].data(), 16, 0);
+   for(int c=0;c<8;c++)for(int i=0;i<16;i++)assert(ch8[c][i]==0.0f);
+   for(int c=0;c<8;c++)std::fill(ch8[c].begin(), ch8[c].end(), 1.0f);
+   noise_render_surround(stable, ch8[0].data(), ch8[1].data(), nullptr, ch8[3].data(), ch8[4].data(), ch8[5].data(), ch8[6].data(), ch8[7].data(), 16, 0);
+   for(int c=0;c<8;c++)if(c!=2)for(int i=0;i<16;i++)assert(ch8[c][i]==0.0f);
+   std::vector<std::vector<float>> ch10(10, std::vector<float>(16, 1.0f));
+   noise_render_spatial(nullptr, ch10[0].data(), ch10[1].data(), ch10[2].data(), ch10[3].data(), ch10[4].data(), ch10[5].data(), ch10[6].data(), ch10[7].data(), ch10[8].data(), ch10[9].data(), 16, 0);
+   for(int c=0;c<10;c++)for(int i=0;i<16;i++)assert(ch10[c][i]==0.0f);
+   for(int c=0;c<10;c++)std::fill(ch10[c].begin(), ch10[c].end(), 1.0f);
+   noise_render_spatial(stable, ch10[0].data(), ch10[1].data(), ch10[2].data(), ch10[3].data(), ch10[4].data(), ch10[5].data(), ch10[6].data(), ch10[7].data(), nullptr, ch10[9].data(), 16, 0);
+   for(int c=0;c<10;c++)if(c!=8)for(int i=0;i<16;i++)assert(ch10[c][i]==0.0f);
+  }
   assert(noise_remaining(nullptr)==-1);
   assert(noise_finished(nullptr)==0);
   assert(noise_timer_revision(nullptr)==0);

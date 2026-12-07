@@ -176,10 +176,15 @@ struct ScenePreferences: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        scene = try container.decodeIfPresent(SoundScene.self, forKey: .scene) ?? .veil
-        controlsByScene = try container.decodeIfPresent([String: SceneControls].self, forKey: .controlsByScene) ?? [:]
-        timer = try container.decodeIfPresent(Int.self, forKey: .timer) ?? 0
-        headTracking = try container.decodeIfPresent(Bool.self, forKey: .headTracking) ?? true
+        if let rawScene = try? container.decodeIfPresent(String.self, forKey: .scene),
+           let decodedScene = SoundScene(rawValue: rawScene) {
+            scene = decodedScene
+        } else {
+            scene = .veil
+        }
+        controlsByScene = (try? container.decodeIfPresent([String: SceneControls].self, forKey: .controlsByScene)) ?? [:]
+        timer = (try? container.decodeIfPresent(Int.self, forKey: .timer)) ?? 0
+        headTracking = (try? container.decodeIfPresent(Bool.self, forKey: .headTracking)) ?? true
     }
 
     var activeControls: SceneControls {

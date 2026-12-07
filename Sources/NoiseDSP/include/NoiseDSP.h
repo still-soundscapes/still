@@ -42,6 +42,13 @@ typedef struct {
     double spectralDriftOctaves;
 } NoiseLayer;
 
+// Threading contract (per NoiseDSP instance):
+// - Single-producer / single-consumer (SPSC): all noise_submit and noise_submit_layer
+//   calls for a given instance must be serialized on a single producer thread (or
+//   externally synchronized), because they mutate unsynchronized control-side caches
+//   and the SPSC write index.
+// - All noise_render* calls for a given instance must run on a single consumer thread.
+// - Stop all rendering and submissions before calling noise_destroy.
 int noise_submit_layer(NoiseDSP *dsp, NoiseParameters params, NoiseLayer layer);
 NoiseDSP *noise_create(double sampleRate, uint64_t seed);
 void noise_destroy(NoiseDSP *dsp);
