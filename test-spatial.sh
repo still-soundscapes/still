@@ -11,7 +11,7 @@ still_sources=(
  Sources/Still/SpatialAudioEngine.swift
  Sources/Still/AudioModel.swift
 )
-for suite in ProductBaseline SpatialConfiguration SpatialRendering SpatialMedia SpatialSmoke; do
+for suite in ProductBaseline FireLoudness SpatialConfiguration SpatialRendering SpatialMedia SpatialSmoke; do
  swiftc -D AUDIO_TESTING -parse-as-library -module-cache-path "$build_root/Cache/clang" -I Sources/NoiseDSP/include \
   "${still_sources[@]}" "Tests/$suite.swift" \
   .test-build/NoiseDSP.o \

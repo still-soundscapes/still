@@ -45,6 +45,6 @@ import AVFoundation
         print("Active output: \(model.outputDeviceName); \(model.outputFormatDescription)")
         model.pause(immediate: true)
         try require(!model.playing && !model.spatialRenderingActive, "Pause failed")
-        print("PASS live Veil/Cabin/Ember scenes, controls, automatic output and pause")
+        print("PASS live v3 scenes, controls, automatic output and pause")
     }
 }

@@ -101,6 +101,7 @@ class SigningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             shutil.copy(ROOT / 'generate_project.py', folder)
+            shutil.copy(ROOT / 'macOS-Info.plist', folder)
             (folder / 'Sources').mkdir()
             (folder / 'Sources/App.swift').write_text('import Foundation\n')
             (folder / 'Sources/SDT/LICENSES').mkdir(parents=True)

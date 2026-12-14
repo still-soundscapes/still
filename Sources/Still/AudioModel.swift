@@ -121,10 +121,44 @@ private final class LifecycleHandles {
 
     let audioEngine = SpatialAudioEngine()
     var productPlayback = true
+    var usingCustomEmitters = false
     var sceneEmitters: [SceneEmitter] = []
     var scenePositions: [AVAudio3DPoint] = []
     var sceneMotionTime = 0.0
     var offlineRendering = false
+    private var currentSceneLayout = StillSceneLayout()
+
+    private var useSceneEngine: Bool {
+        productPlayback && !usingCustomEmitters && audioEngine.sceneEngine != nil
+    }
+
+    func visualTelemetry() -> NoiseVisualTelemetry {
+        guard useSceneEngine, playing, let sEngine = audioEngine.sceneEngine else {
+            return NoiseVisualTelemetry()
+        }
+        return noise_scene_telemetry(sEngine)
+    }
+
+    private func dspTimerRevision() -> UInt32 {
+        if useSceneEngine, let sEngine = audioEngine.sceneEngine {
+            return noise_scene_timer_revision(sEngine)
+        }
+        return audioEngine.primaryDSP.map { noise_timer_revision($0) } ?? 0
+    }
+
+    private func dspRemaining() -> Double {
+        if useSceneEngine, let sEngine = audioEngine.sceneEngine {
+            return noise_scene_remaining(sEngine)
+        }
+        return audioEngine.primaryDSP.map { noise_remaining($0) } ?? -1
+    }
+
+    private func dspFinished() -> Bool {
+        if useSceneEngine, let sEngine = audioEngine.sceneEngine {
+            return noise_scene_finished(sEngine) != 0
+        }
+        return audioEngine.primaryDSP.map { noise_finished($0) != 0 } ?? false
+    }
 
     private let lifecycle = LifecycleHandles()
     private var lastMovementTick: TimeInterval?
@@ -306,8 +340,10 @@ private final class LifecycleHandles {
         scene.directionMotion = false
         scene.volume = 0.7
         scene.timer = preferences.timer
+        usingCustomEmitters = false
+        currentSceneLayout = preferences.scene.sceneLayout(controls: preferences.activeControls)
         sceneEmitters = preferences.scene.emitters(controls: preferences.activeControls)
-        sceneMotionSpeed = preferences.scene.motionSpeed(for: preferences.activeControls)
+        sceneMotionSpeed = Double(currentSceneLayout.motionSpeed)
         scene.spatialSources = sceneEmitters.map { SpatialSource(level: $0.level) }
 
         // Pad scenePositions if the new scene has more emitters than currently tracked.
@@ -356,41 +392,62 @@ private final class LifecycleHandles {
         var submitted = true
         let spatialDSPs = audioEngine.spatialDSPs
         if !spatialDSPs.isEmpty {
-            audioEngine.updateRoomAmbience(enabled: settings.roomAmbience == true)
-            let scenePower = spatialDSPs.indices.reduce(0.0) { sum, i in
-                let source = spatialConfiguration(i)
-                return sum + (source.enabled ? source.level * source.level : 0)
-            }
-            // Preserve scene power as independent emitters are enabled or disabled.
-            let sceneScale = 1 / sqrt(max(1, scenePower))
+            if useSceneEngine, let sEngine = audioEngine.sceneEngine {
+                audioEngine.setUseCustomLayerMode(false)
+                audioEngine.applySceneReverb(
+                    layout: currentSceneLayout,
+                    emitterBlends: sceneEmitters.map(\.reverbBlend)
+                )
+                let c = preferences.activeControls.clamped
+                var sc = StillSceneControls()
+                sc.sceneId = preferences.scene.dspSceneID
+                sc.volume = directionCheck == nil ? p.volume : 0
+                sc.primary = c.primary
+                sc.secondary = c.secondary
+                sc.tertiary = c.tertiary
+                sc.playing = p.playing
+                sc.timerSeconds = p.timerSeconds
+                sc.timerStartRemaining = p.timerStartRemaining
+                sc.timerRevision = p.timerRevision
+                submitted = (noise_scene_submit(sEngine, sc) != 0)
+            } else {
+                audioEngine.setUseCustomLayerMode(true)
+                audioEngine.updateRoomAmbience(enabled: settings.roomAmbience == true)
+                let scenePower = spatialDSPs.indices.reduce(0.0) { sum, i in
+                    let source = spatialConfiguration(i)
+                    return sum + (source.enabled ? source.level * source.level : 0)
+                }
+                // Preserve scene power as independent emitters are enabled or disabled.
+                let sceneScale = 1 / sqrt(max(1, scenePower))
 
-            for (i, pointer) in spatialDSPs.enumerated() {
-                var spatial = p
-                spatial.width = 0
-                spatial.motion = 0
-                if productPlayback {
-                    if i < sceneEmitters.count {
-                        let configuration = spatialConfiguration(i)
-                        spatial.volume = directionCheck == nil && configuration.enabled ? p.volume : 0
-                        let accepted = noise_submit_layer(pointer, spatial, sceneEmitters[i].generator)
-                        submitted = (accepted != 0) && submitted
+                for (i, pointer) in spatialDSPs.enumerated() {
+                    var spatial = p
+                    spatial.width = 0
+                    spatial.motion = 0
+                    if productPlayback {
+                        if i < sceneEmitters.count {
+                            let configuration = spatialConfiguration(i)
+                            spatial.volume = directionCheck == nil && configuration.enabled ? p.volume : 0
+                            let accepted = noise_submit_layer(pointer, spatial, sceneEmitters[i].generator)
+                            submitted = (accepted != 0) && submitted
+                        } else {
+                            // Unused slot when switching to a scene with fewer emitters: fade smoothly to silence.
+                            spatial.volume = 0
+                            var silent = NoiseLayer()
+                            silent.lowHz = 20
+                            silent.highHz = 18000
+                            let accepted = noise_submit_layer(pointer, spatial, silent)
+                            submitted = (accepted != 0) && submitted
+                        }
                     } else {
-                        // Unused slot when switching to a scene with fewer emitters: fade smoothly to silence.
-                        spatial.volume = 0
-                        var silent = NoiseLayer()
-                        silent.lowHz = 20
-                        silent.highHz = 18000
-                        let accepted = noise_submit_layer(pointer, spatial, silent)
+                        let configuration = spatialConfiguration(i)
+                        spatial.texture = Int32(configuration.texture)
+                        spatial.volume = directionCheck == nil && configuration.enabled
+                            ? p.volume * Float(configuration.level * sceneScale)
+                            : 0
+                        let accepted = noise_submit(pointer, spatial)
                         submitted = (accepted != 0) && submitted
                     }
-                } else {
-                    let configuration = spatialConfiguration(i)
-                    spatial.texture = Int32(configuration.texture)
-                    spatial.volume = directionCheck == nil && configuration.enabled
-                        ? p.volume * Float(configuration.level * sceneScale)
-                        : 0
-                    let accepted = noise_submit(pointer, spatial)
-                    submitted = (accepted != 0) && submitted
                 }
             }
 
@@ -475,7 +532,7 @@ private final class LifecycleHandles {
                 highVolumeCushionActive = false
             }
             #endif
-            if timerExpired || (audioEngine.primaryDSP.map { noise_finished($0) != 0 } ?? false) {
+            if timerExpired || dspFinished() {
                 timerExpired = false
                 timerStartRemaining = -1
                 timerRevision &+= 1
@@ -596,17 +653,17 @@ private final class LifecycleHandles {
         var expired = false
         // Stop first: revision and remaining must describe the same completed render block.
         audioEngine.engine?.stop()
-        if let dsp = audioEngine.primaryDSP, noise_timer_revision(dsp) == timerRevision {
-            let dspRemaining = noise_remaining(dsp)
-            if noise_finished(dsp) != 0 || (settings.timer > 0 && dspRemaining <= 0) {
+        if (audioEngine.primaryDSP != nil || audioEngine.sceneEngine != nil), dspTimerRevision() == timerRevision {
+            let dspRem = dspRemaining()
+            if dspFinished() || (settings.timer > 0 && dspRem <= 0) {
                 expired = true
                 timerExpired = true
                 timerStartRemaining = -1
                 remaining = 0
             } else {
-                timerStartRemaining = dspRemaining
+                timerStartRemaining = dspRem
                 if settings.timer > 0 {
-                    remaining = dspRemaining
+                    remaining = dspRem
                 }
             }
         }
@@ -699,9 +756,9 @@ private final class LifecycleHandles {
                 lifecycle.countdownTimer = timer
             } else if desiredCountdownMode == 2 {
                 refreshRemainingFromDSP()
-                if let dsp = audioEngine.primaryDSP,
-                   noise_timer_revision(dsp) == timerRevision,
-                   noise_finished(dsp) != 0 {
+                if (audioEngine.primaryDSP != nil || audioEngine.sceneEngine != nil),
+                   dspTimerRevision() == timerRevision,
+                   dspFinished() {
                     scheduledCountdownMode = 0
                     pause()
                     return
@@ -743,21 +800,22 @@ private final class LifecycleHandles {
     }
 
     private func refreshRemainingFromDSP() {
-        guard let dsp = audioEngine.primaryDSP, noise_timer_revision(dsp) == timerRevision else { return }
-        let dspRemaining = noise_remaining(dsp)
-        if noise_finished(dsp) != 0 {
+        guard (audioEngine.primaryDSP != nil || audioEngine.sceneEngine != nil),
+              dspTimerRevision() == timerRevision else { return }
+        let dspRem = dspRemaining()
+        if dspFinished() {
             timerExpired = true
             remaining = 0
         } else {
-            remaining = dspRemaining
+            remaining = dspRem
         }
     }
 
     func pollPlaybackStatus() {
         refreshRemainingFromDSP()
-        if playing, let dsp = audioEngine.primaryDSP,
-           noise_timer_revision(dsp) == timerRevision,
-           noise_finished(dsp) != 0 {
+        if playing, (audioEngine.primaryDSP != nil || audioEngine.sceneEngine != nil),
+           dspTimerRevision() == timerRevision,
+           dspFinished() {
             timerExpired = true
             remaining = 0
             pause()

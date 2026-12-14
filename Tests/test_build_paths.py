@@ -32,6 +32,10 @@ if name == 'swift':
     (release / 'NoiseDSP.build/NoiseDSP.cpp.o').write_bytes(b'fixture object')
     (release / 'SDT.build').mkdir(exist_ok=True)
     (release / 'SDT.build/SDTCommon.c.o').write_bytes(b'fixture SDT object')
+elif name == 'clang++':
+    output = pathlib.Path(args[args.index('-o') + 1])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(b'fixture compiled NoiseDSP object')
 elif name == 'swiftc':
     objects = [pathlib.Path(p) for p in args if p.endswith('.o')]
     if not objects or not all(p.is_file() for p in objects):
@@ -70,7 +74,7 @@ class BuildPathTests(unittest.TestCase):
         (self.root / 'build/Still').symlink_to('Still.app/Contents/MacOS/Still')
         self.calls = base / 'calls.jsonl'
         bin_dir = base / 'bin'; bin_dir.mkdir()
-        for name in ('swift', 'swiftc', 'codesign', 'xattr', 'python3'):
+        for name in ('swift', 'swiftc', 'clang++', 'codesign', 'xattr', 'python3'):
             stub = bin_dir / name
             stub.write_text(f'#!{sys.executable}\n' + TOOL)
             stub.chmod(0o700)
@@ -146,10 +150,16 @@ class BuildPathTests(unittest.TestCase):
             with self.subTest(script=script):
                 result = self.run_script(script)
                 self.assertEqual(result.returncode, 0, result.stderr)
-        compiles = [c for c in self.read_calls() if c['name'] == 'swiftc']
-        self.assertEqual(len(compiles), 7)
+        calls = self.read_calls()
+        dsp_compiles = [c for c in calls if c['name'] == 'clang++']
+        self.assertEqual(len(dsp_compiles), 2)
+        for dsp_compile in dsp_compiles:
+            self.assertIn('Sources/NoiseDSP/NoiseDSP.cpp', dsp_compile['args'])
+            self.assertIn('.test-build/NoiseDSP.o', dsp_compile['args'])
+        compiles = [c for c in calls if c['name'] == 'swiftc']
+        self.assertEqual(len(compiles), 8)
         for compile in compiles:
-            self.assertIn(str(self.external / 'Build/Intermediates.noindex/release/NoiseDSP.build/NoiseDSP.cpp.o'), compile['args'])
+            self.assertIn('.test-build/NoiseDSP.o', compile['args'])
             self.assertFalse(any('SDT.build' in arg for arg in compile['args']))
             self.assertEqual(compile['args'][compile['args'].index('-module-cache-path') + 1], str(self.external / 'Cache/clang'))
             self.assertIn('AUDIO_TESTING', compile['args'])

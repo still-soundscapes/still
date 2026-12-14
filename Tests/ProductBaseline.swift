@@ -38,16 +38,15 @@ import NoiseDSP
         try require(SoundScene.outputGainDB == 0, "Output peak limiter must stay at neutral 0 dB pre-gain")
 
         for scene in SoundScene.allCases {
-            for controls in [SceneControls(primary: 0, secondary: 0),
-                             SceneControls(primary: 0.5, secondary: 0.5),
-                             SceneControls(primary: 1, secondary: 1)] {
+            for controls in [SceneControls(primary: 0, secondary: 0, tertiary: 0),
+                             SceneControls(primary: 0.5, secondary: 0.5, tertiary: 0.5),
+                             SceneControls(primary: 1, secondary: 1, tertiary: 1)] {
                 let emitters = scene.emitters(controls: controls)
                 try require(emitters.count == 12, "\(scene.name) must compile 12 bounded emitters")
                 try require(emitters.allSatisfy {
                     $0.level > 0 && $0.position.x.isFinite && $0.position.y.isFinite && $0.position.z.isFinite &&
                     $0.generator.presentationDB >= -60 && $0.generator.presentationDB <= 24
                 }, "Valid emitter configuration for \(scene.name)")
-                // Every scene uses pure procedural continuous/enveloped noise (zero recordings or SDT).
                 try require(emitters.allSatisfy { $0.generator.excitation <= 2 },
                             "\(scene.name) must stay 100% procedural")
             }
@@ -58,16 +57,16 @@ import NoiseDSP
         try require(veil[0].position.y < 0 && veil[8].position.y > 0.3,
                     "Veil must separate low bed and overhead canopy in elevation")
 
-        // Cabin Room knob draws interior walls closer while roof rain sits overhead and distant weather stays outside.
-        let cabinOpen = SoundScene.cabin.emitters(controls: SceneControls(primary: 0.5, secondary: 0))
-        let cabinCozy = SoundScene.cabin.emitters(controls: SceneControls(primary: 0.5, secondary: 1))
+        // Cabin Shelter knob draws interior walls (0..3) closer while exterior rain (4..7) stays outside and roof drops (8..11) sit overhead.
+        let cabinOpen = SoundScene.cabin.emitters(controls: SceneControls(primary: 0.5, secondary: 0, tertiary: 0.5))
+        let cabinCozy = SoundScene.cabin.emitters(controls: SceneControls(primary: 0.5, secondary: 1, tertiary: 0.5))
         let origin = AVAudio3DPoint(x: 0, y: 0, z: 0)
         let avgRadius: ([SceneEmitter]) -> Double = { list in
             list.reduce(0.0) { $0 + distance($1.position, origin) } / Double(list.count)
         }
-        try require(avgRadius(Array(cabinCozy.prefix(6))) < avgRadius(Array(cabinOpen.prefix(6))) * 0.70,
-                    "Cabin Room knob must draw interior enclosure closer")
-        try require(cabinCozy[6].position.y > 0.45 && distance(cabinCozy[10].position, origin) > 2.0,
+        try require(avgRadius(Array(cabinCozy.prefix(4))) < avgRadius(Array(cabinOpen.prefix(4))) * 0.70,
+                    "Cabin Shelter knob must draw interior enclosure closer")
+        try require(cabinCozy[8].position.y > 0.45 && distance(cabinCozy[4].position, origin) > 2.0,
                     "Cabin must keep roof rain overhead and distant weather outside the walls")
 
         print("PASS geometry, overheadArc, procedural recipes, Veil elevation decoupling and Cabin enclosure")
@@ -82,7 +81,7 @@ import NoiseDSP
             for _ in 0..<24 { _ = try model.renderOffline() } // settle startup ramp
 
             let beforePos = model.spatialDisplay.positions
-            model.preferences.activeControls = SceneControls(primary: 0.9, secondary: 0.85)
+            model.preferences.activeControls = SceneControls(primary: 0.9, secondary: 0.85, tertiary: 0.8)
             // Verify smooth repositioning (no instantaneous jump on knob change).
             try require(zip(beforePos, model.spatialDisplay.positions).allSatisfy { distance($0, $1) < 1e-6 },
                         "Knob adjustment must ease positions smoothly")
@@ -200,9 +199,9 @@ import NoiseDSP
             try require(model.spatialOutputGain == 0.5 && model.productBoostDB == nil,
                         "Retain environment attenuation and neutral output limiter")
             for scene in SoundScene.allCases {
-                for controls in [SceneControls(primary: 0, secondary: 0),
-                                 SceneControls(primary: 0.5, secondary: 0.5),
-                                 SceneControls(primary: 1, secondary: 1)] {
+                for controls in [SceneControls(primary: 0, secondary: 0, tertiary: 0),
+                                 SceneControls(primary: 0.5, secondary: 0.5, tertiary: 0.5),
+                                 SceneControls(primary: 1, secondary: 1, tertiary: 1)] {
                     let before = model.spatialDisplay.positions
                     model.preferences.scene = scene
                     model.preferences.activeControls = controls
@@ -239,7 +238,7 @@ import NoiseDSP
             }
             model.finishOffline()
         }
-        print("PASS Veil/Cabin/Ember across all knob extremes and pause at 44.1/48/96 kHz; peak \(peak), wall \(ProcessInfo.processInfo.systemUptime - started)s")
+        print("PASS all 8 v3 scenes across all 3-slider extremes and pause at 44.1/48/96 kHz; peak \(peak), wall \(ProcessInfo.processInfo.systemUptime - started)s")
     }
 
     @MainActor static func checkTimer() throws {
@@ -271,7 +270,7 @@ import NoiseDSP
         for _ in 0..<100 { _ = try model.renderOffline() }
         model.pause(immediate: true)
         model.setTimer(30)
-        model.preferences.scene = .ember
+        model.preferences.scene = .rain
         model.outputRouteChanged()
         try model.startOffline(sampleRate: 44100, product: true)
         _ = try model.renderOffline()
@@ -319,35 +318,39 @@ import NoiseDSP
             try require(model.preferences.timer == 60 && model.settings.volume == 0.7,
                         "Copy only supported timer from v1 without copying legacy gain/EQ")
 
-            // Per-scene knob memory stays independent across switches.
-            model.preferences.activeControls = SceneControls(primary: 0.2, secondary: 0.8)
+            // Per-scene 3-slider memory stays independent across switches.
+            model.preferences.activeControls = SceneControls(primary: 0.2, secondary: 0.8, tertiary: 0.35)
             model.preferences.scene = .cabin
-            model.preferences.activeControls = SceneControls(primary: 0.9, secondary: 0.3)
+            model.preferences.activeControls = SceneControls(primary: 0.9, secondary: 0.3, tertiary: 0.75)
             model.preferences.scene = .veil
             try require(abs(model.preferences.activeControls.primary - 0.2) < 1e-9 &&
-                        abs(model.preferences.activeControls.secondary - 0.8) < 1e-9,
-                        "Per-scene knob memory must stay independent")
+                        abs(model.preferences.activeControls.secondary - 0.8) < 1e-9 &&
+                        abs(model.preferences.activeControls.tertiary - 0.35) < 1e-9,
+                        "Per-scene 3-slider memory must stay independent")
 
-            model.preferences.scene = .ember
+            model.preferences.scene = .rain
             model.setTimer(30)
             let restored = AudioModel()
-            try require(restored.preferences.scene == .ember && restored.preferences.timer == 30 && !restored.playing,
+            try require(restored.preferences.scene == .rain && restored.preferences.timer == 30 && !restored.playing,
                         "Restore scene and timer without autoplay")
-            try require(abs(restored.preferences.controls(for: .cabin).primary - 0.9) < 1e-9,
-                        "Restore per-scene knob values")
+            try require(abs(restored.preferences.controls(for: .cabin).primary - 0.9) < 1e-9 &&
+                        abs(restored.preferences.controls(for: .cabin).tertiary - 0.75) < 1e-9,
+                        "Restore per-scene 3-slider values")
 
             defaults.set(Data("{\"scene\":\"unknown\",\"timer\":7}".utf8), forKey: ScenePreferences.key)
             try require(ScenePreferences.load().scene == .veil && ScenePreferences.load().timer == 0,
                         "Invalid scene data falls back safely")
 
+            // Verify legacy 2-slider JSON (without `tertiary`) & removed scene `"ember"` upgrade gracefully!
             defaults.set(
-                Data("{\"scene\":\"unknown\",\"timer\":60,\"headTracking\":false,\"controlsByScene\":{\"cabin\":{\"primary\":0.75,\"secondary\":0.25}}}".utf8),
+                Data("{\"scene\":\"ember\",\"timer\":60,\"headTracking\":false,\"controlsByScene\":{\"cabin\":{\"primary\":0.75,\"secondary\":0.25}}}".utf8),
                 forKey: ScenePreferences.key
             )
             let lenient = ScenePreferences.load()
             try require(lenient.scene == .veil && lenient.timer == 60 && lenient.headTracking == false &&
-                        abs(lenient.controls(for: .cabin).primary - 0.75) < 1e-9,
-                        "Unknown scene must fall back leniently without resetting timer, head tracking, or controls")
+                        abs(lenient.controls(for: .cabin).primary - 0.75) < 1e-9 &&
+                        abs(lenient.controls(for: .cabin).tertiary - 0.5) < 1e-9,
+                        "Legacy 2-slider JSON and removed scenes must fall back leniently without resetting timer, head tracking, or controls")
 
             try checkGeometry()
             try checkLiveKnobMorphingAndMotion()

@@ -2,25 +2,31 @@ import AppIntents
 import Foundation
 
 enum SoundSceneAppEnum: String, AppEnum {
-    case veil, cabin, ember, canopy, undertow
+    case veil, cabin, canopy, undertow, rain, steam, drift, train
 
     static var typeDisplayRepresentation: TypeDisplayRepresentation = "Soundscape"
 
     static var caseDisplayRepresentations: [SoundSceneAppEnum: DisplayRepresentation] = [
         .veil: DisplayRepresentation(title: "Veil", subtitle: "Soft drifting noise"),
         .cabin: DisplayRepresentation(title: "Cabin", subtitle: "Rain on a quiet roof"),
-        .ember: DisplayRepresentation(title: "Ember", subtitle: "Warm hearth glow"),
         .canopy: DisplayRepresentation(title: "Canopy", subtitle: "Wind in the trees"),
-        .undertow: DisplayRepresentation(title: "Undertow", subtitle: "Ocean swells & mist")
+        .undertow: DisplayRepresentation(title: "Undertow", subtitle: "Ocean swells & mist"),
+        .rain: DisplayRepresentation(title: "Rain", subtitle: "Gentle outdoor rainfall"),
+        .steam: DisplayRepresentation(title: "Steam", subtitle: "Warm radiator & vapor"),
+        .drift: DisplayRepresentation(title: "Drift", subtitle: "Quiet nocturnal cabin hum"),
+        .train: DisplayRepresentation(title: "Train", subtitle: "Steady rail & coach rhythm")
     ]
 
     var soundScene: SoundScene {
         switch self {
         case .veil: .veil
         case .cabin: .cabin
-        case .ember: .ember
         case .canopy: .canopy
         case .undertow: .undertow
+        case .rain: .rain
+        case .steam: .steam
+        case .drift: .drift
+        case .train: .train
         }
     }
 }

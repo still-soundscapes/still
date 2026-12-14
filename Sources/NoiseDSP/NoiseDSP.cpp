@@ -1007,3 +1007,81 @@ void noise_render_spatial(
         }
     }
 }
+
+// ============================================================================
+// Still v3 12-Emitter Production Scene Engine Bridge
+// ============================================================================
+#include "StillV3Worlds.h"
+
+struct NoiseSceneEngine {
+    still_v3::SceneEngineImpl impl;
+    NoiseSceneEngine(double sampleRate, uint64_t seed) : impl(sampleRate, seed) {}
+};
+
+extern "C" {
+
+NoiseSceneEngine *noise_scene_create(double sampleRate, uint64_t seed) {
+    if (!std::isfinite(sampleRate) || sampleRate < 8000.0 || sampleRate > 384000.0) return nullptr;
+    try {
+        return new NoiseSceneEngine(sampleRate, seed);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+void noise_scene_destroy(NoiseSceneEngine *engine) {
+    delete engine;
+}
+
+int noise_scene_submit(NoiseSceneEngine *engine, StillSceneControls controls) {
+    if (!engine) return 0;
+    return engine->impl.submit(controls);
+}
+
+void noise_scene_layout(int32_t sceneId, double primary, double secondary, double tertiary, StillSceneLayout *outLayout) {
+    if (!outLayout) return;
+    still_v3::get_scene_layout(sceneId, primary, secondary, tertiary, *outLayout);
+}
+
+void noise_scene_render_channel(
+    NoiseSceneEngine *engine,
+    int32_t channelIndex,
+    int64_t sampleTime,
+    float *outBuffer,
+    uint32_t frames) {
+    if (!outBuffer || frames == 0) return;
+    if (!engine) {
+        std::fill_n(outBuffer, frames, 0.0f);
+        return;
+    }
+    engine->impl.render_channel(channelIndex, sampleTime, outBuffer, frames);
+}
+
+double noise_scene_remaining(NoiseSceneEngine *engine) {
+    if (!engine) return -1.0;
+    auto r = engine->impl.remain_tenths.load(std::memory_order_relaxed);
+    return r == UINT32_MAX ? -1.0 : double(r) / 10.0;
+}
+
+uint32_t noise_scene_timer_revision(NoiseSceneEngine *engine) {
+    if (!engine) return 0;
+    return engine->impl.applied_timer_rev.load(std::memory_order_acquire);
+}
+
+int noise_scene_finished(NoiseSceneEngine *engine) {
+    if (!engine) return 0;
+    return engine->impl.finished_flag.load(std::memory_order_relaxed) != 0 ? 1 : 0;
+}
+
+NoiseVisualTelemetry noise_scene_telemetry(NoiseSceneEngine *engine) {
+    NoiseVisualTelemetry t{};
+    if (!engine) return t;
+    t.lowEnergy      = engine->impl.tel_low.load(std::memory_order_relaxed);
+    t.midEnergy      = engine->impl.tel_mid.load(std::memory_order_relaxed);
+    t.highEnergy     = engine->impl.tel_high.load(std::memory_order_relaxed);
+    t.transientPulse = engine->impl.tel_pulse.load(std::memory_order_relaxed);
+    t.envelopeDepth  = engine->impl.tel_env.load(std::memory_order_relaxed);
+    return t;
+}
+
+} // extern "C"

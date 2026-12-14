@@ -1,7 +1,7 @@
 import AVFoundation
 import Darwin
 
-// Measures offline A-weighted/broadband loudness balance and headroom across Veil, Cabin, and Ember.
+// Measures offline broadband loudness balance and headroom across all 8 Still v3 scenes.
 @main struct SceneLoudness {
     @MainActor static func main() throws {
         let defaults = UserDefaults.standard

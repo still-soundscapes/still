@@ -3,7 +3,7 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/art/repo-banner-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="docs/art/repo-banner-light.svg" />
-      <img alt="Still — Some space for yourself. Five gentle 3D soundscapes for iPhone, iPad, and Mac." src="docs/art/repo-banner-light.svg" width="100%" />
+      <img alt="Still — Some space for yourself. Eight gentle 3D soundscapes for iPhone, iPad, and Mac." src="docs/art/repo-banner-light.svg" width="100%" />
     </picture>
   </a>
 </p>
@@ -26,17 +26,20 @@
 
 ---
 
-## Five Soundscapes
+## Eight Soundscapes
 
-Every soundscape runs live on your device across twelve spatial audio sources, with two simple sliders remembered automatically per scene:
+Every soundscape runs live on your device across twelve spatial audio sources, with three simple sliders remembered automatically per scene:
 
 | Soundscape | Feel | Controls |
 | :--- | :--- | :--- |
-| **Veil** | Soft drifting noise moving gently around and above you | *Shade* · *Drift* |
-| **Cabin** | Quiet wooden room with muffled rain falling on the roof overhead | *Weather* · *Room* |
-| **Ember** | Steady, warm hearth glow that shifts smoothly with no sharp pops | *Flicker* · *Warmth* |
-| **Canopy** | Woodland breezes rolling past beneath soft rustling leaves | *Breeze* · *Leaves* |
-| **Undertow** | Deep ocean swells with soft mist trailing behind each wave | *Swell* · *Spray* |
+| **Veil** | Soft drifting noise sweeping smoothly across brown, pink, and white | *Shade* · *Drift* · *Space* |
+| **Drift** | Quiet nocturnal highway cabin hum with soft overhead airflow | *Cruise* · *Cabin* · *Road* |
+| **Canopy** | Woodland breezes sweeping past beneath soft rustling leaves | *Breeze* · *Leaves* · *Depth* |
+| **Undertow** | Deep ocean swells with soft receding mist trailing each wave | *Swell* · *Spray* · *Shore* |
+| **Rain** | Gentle outdoor rainfall morphing between sheltered walls and open trees | *Intensity* · *Drops* · *Expanse* |
+| **Cabin** | Quiet wooden room with rain pattering on the shingled roof overhead | *Downpour* · *Shelter* · *Roof Drops* |
+| **Steam** | Warm cast-iron radiator boiler, hollow pipes, and wide airy vapor | *Pressure* · *Hiss* · *Pipes* |
+| **Train** | Steady rail carriage roll, staggered track clacks, and soft coach rhythm | *Speed* · *Track* · *Coach* |
 
 ## Highlights
 
@@ -91,6 +94,8 @@ We keep engineering details out of the user-facing website and organized under [
 
 ## License
 
-Source code is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [`LICENSE`](LICENSE). Official App Store releases are distributed by Still Soundscapes under Apple’s Standard EULA. By submitting a pull request to this repository, you agree that your contributions may be licensed under AGPL-3.0 and distributed in official App Store builds.
+Source code is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [`LICENSE`](LICENSE) — together with an explicit **AGPL-3.0 Section 7 Apple App Store Exception** and contributor agreement in [`LICENSE-EXCEPTIONS.md`](LICENSE-EXCEPTIONS.md). Official App Store releases are distributed by Still Soundscapes under Apple’s Standard EULA. By submitting a pull request to this repository, you agree to the contributor terms in [`LICENSE-EXCEPTIONS.md`](LICENSE-EXCEPTIONS.md) (licensing under AGPL-3.0 with the Section 7 App Store Exception and distribution in official App Store builds).
 
-Original UI illustration and icons are drawn with SwiftUI Canvas. Xoshiro/SplitMix PRNG algorithms are public domain (https://prng.di.unimi.it/). No third-party audio recordings or GPL-incompatible dependencies are shipped in the app.
+Repository marketing banners (`docs/art/`) and README screenshots (`docs/screenshots/`) are **excluded from AGPL-3.0**, are never bundled into `Still.app`, and are licensed under **CC BY-NC-ND 4.0** (matching the Still Soundscapes brand and website repositories) — see [`LICENSE-EXCEPTIONS.md`](LICENSE-EXCEPTIONS.md).
+
+Original in-app UI illustration (`SceneArtwork.swift`) and app icons (`Assets.xcassets`, `Resources/AppIcon.icns`) are part of the application codebase. Xoshiro/SplitMix PRNG algorithms are public domain (https://prng.di.unimi.it/). No third-party proprietary audio recordings or AGPL-incompatible dependencies are shipped in the app.

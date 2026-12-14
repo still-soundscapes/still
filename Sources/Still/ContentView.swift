@@ -98,7 +98,8 @@ struct ContentView: View {
                 SceneHeroArtwork(
                     scene: model.preferences.scene,
                     controls: model.preferences.activeControls,
-                    playing: model.playing
+                    playing: model.playing,
+                    telemetryProvider: { model.visualTelemetry() }
                 )
 
                 VStack(spacing: 4) {
@@ -192,6 +193,8 @@ struct ContentView: View {
                     Text("Started softly · volume is high")
                         .font(.caption)
                         .foregroundStyle(palette.accent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("Adjust volume with your device buttons, or tap to play at normal level.")
@@ -207,7 +210,7 @@ struct ContentView: View {
     // MARK: - Live Scene Tuning & Sleep Timer
 
     private var tuningPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             sceneSlider(
                 descriptor: model.preferences.scene.primaryControl,
                 value: Binding(
@@ -220,6 +223,13 @@ struct ContentView: View {
                 value: Binding(
                     get: { model.preferences.activeControls.secondary },
                     set: { model.preferences.activeControls.secondary = $0 }
+                )
+            )
+            sceneSlider(
+                descriptor: model.preferences.scene.tertiaryControl,
+                value: Binding(
+                    get: { model.preferences.activeControls.tertiary },
+                    set: { model.preferences.activeControls.tertiary = $0 }
                 )
             )
 
@@ -278,20 +288,23 @@ struct ContentView: View {
     }
 
     private func sceneSlider(descriptor: ControlDescriptor, value: Binding<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let rangeSubtitle = descriptor.detentLabels.isEmpty
+            ? "\(descriptor.lowLabel) · \(descriptor.highLabel)"
+            : descriptor.detentLabels.joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: 2) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(descriptor.label)
                         .font(.subheadline.weight(.medium))
                     Spacer(minLength: 12)
-                    Text("\(descriptor.lowLabel) · \(descriptor.highLabel)")
+                    Text(rangeSubtitle)
                         .font(.caption)
                         .foregroundStyle(surface.secondaryInk)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(descriptor.label)
                         .font(.subheadline.weight(.medium))
-                    Text("\(descriptor.lowLabel) · \(descriptor.highLabel)")
+                    Text(rangeSubtitle)
                         .font(.caption)
                         .foregroundStyle(surface.secondaryInk)
                 }
@@ -302,7 +315,8 @@ struct ContentView: View {
                 accent: palette.accent,
                 track: surface.sliderTrack,
                 label: descriptor.label,
-                hint: descriptor.accessibilityHint
+                hint: descriptor.accessibilityHint,
+                detents: descriptor.detents
             )
         }
     }
@@ -375,29 +389,41 @@ struct ContentView: View {
         return String(localized: "\(hours) hours")
     }
 
-    // MARK: - Native Inset Scene List (No Uneven Card Grid)
+    // MARK: - Categorized Native Inset Scene List (8 Signed-Off Soundscapes)
 
     private var sceneList: some View {
-        let scenes = SoundScene.allCases
-        return VStack(spacing: 0) {
-            ForEach(Array(scenes.enumerated()), id: \.element.id) { index, scene in
-                sceneRow(scene)
-                if index < scenes.count - 1 {
-                    let touchesSelection = scene == model.preferences.scene || scenes[index + 1] == model.preferences.scene
-                    if !touchesSelection {
-                        Divider()
-                            .overlay(surface.divider)
-                            .padding(.leading, 62)
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(SoundSceneCategory.allCases) { category in
+                let scenes = category.scenes
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(category.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(surface.secondaryInk)
+                        .padding(.horizontal, 6)
+                        .accessibilityAddTraits(.isHeader)
+
+                    VStack(spacing: 0) {
+                        ForEach(Array(scenes.enumerated()), id: \.element.id) { index, scene in
+                            sceneRow(scene)
+                            if index < scenes.count - 1 {
+                                let touchesSelection = scene == model.preferences.scene || scenes[index + 1] == model.preferences.scene
+                                if !touchesSelection {
+                                    Divider()
+                                        .overlay(surface.divider)
+                                        .padding(.leading, 62)
+                                }
+                            }
+                        }
                     }
+                    .background(surface.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(surface.divider, lineWidth: 1)
+                    )
                 }
             }
         }
-        .background(surface.card)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(surface.divider, lineWidth: 1)
-        )
     }
 
     private func sceneRow(_ scene: SoundScene) -> some View {
@@ -466,10 +492,25 @@ private struct TintedSlider: View {
     let track: Color
     let label: String
     let hint: String
+    var detents: [Double] = []
 
     @State private var dragging = false
+    @State private var activeDetentIndex: Int?
 
     private let thumbDiameter: CGFloat = 20
+
+    private func snapped(_ raw: Double) -> Double {
+        let clamped = min(1, max(0, raw))
+        guard !detents.isEmpty else { return clamped }
+        for (idx, d) in detents.enumerated() {
+            if abs(clamped - d) <= 0.045 {
+                if activeDetentIndex != idx { activeDetentIndex = idx }
+                return d
+            }
+        }
+        if activeDetentIndex != nil { activeDetentIndex = nil }
+        return clamped
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -485,6 +526,15 @@ private struct TintedSlider: View {
                 Capsule()
                     .fill(accent)
                     .frame(width: max(5, knobCenterX), height: 5)
+
+                if !detents.isEmpty {
+                    ForEach(Array(detents.enumerated()), id: \.offset) { _, d in
+                        Circle()
+                            .fill(abs(clamped - d) < 0.01 ? accent : track)
+                            .frame(width: 5, height: 5)
+                            .offset(x: thumbDiameter * 0.5 + usableWidth * d - 2.5, y: 9)
+                    }
+                }
 
                 Circle()
                     .fill(Color.white)
@@ -504,7 +554,7 @@ private struct TintedSlider: View {
             .overlay {
                 HorizontalSliderGestureOverlay(
                     thumbDiameter: thumbDiameter,
-                    onValueChanged: { value = $0 },
+                    onValueChanged: { value = snapped($0) },
                     onDraggingChanged: { isDragging in
                         if dragging != isDragging { dragging = isDragging }
                     }
@@ -516,7 +566,7 @@ private struct TintedSlider: View {
                     .onChanged { drag in
                         dragging = true
                         let normalized = (drag.location.x - thumbDiameter * 0.5) / usableWidth
-                        value = min(1, max(0, normalized))
+                        value = snapped(normalized)
                     }
                     .onEnded { _ in
                         dragging = false
@@ -525,6 +575,7 @@ private struct TintedSlider: View {
             #endif
         }
         .frame(height: 44)
+        .sensoryFeedback(.selection, trigger: activeDetentIndex)
         .accessibilityRepresentation {
             Slider(value: $value, in: 0...1)
                 .accessibilityLabel(label)

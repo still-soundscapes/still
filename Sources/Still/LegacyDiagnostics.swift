@@ -189,6 +189,7 @@ extension AudioModel {
 
     // Exercise variable emitter counts and custom recipes in offline tests.
     func applyCustomEmitters(_ emitters: [SceneEmitter]) {
+        usingCustomEmitters = true
         sceneEmitters = emitters
         settings.spatialSources = emitters.map { SpatialSource(level: $0.level) }
         if scenePositions.count < emitters.count {

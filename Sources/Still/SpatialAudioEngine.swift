@@ -11,9 +11,12 @@ private final class EngineResources: @unchecked Sendable {
     var engine: AVAudioEngine?
     var stereoSource: AVAudioSourceNode?
     var primaryDSP: OpaquePointer?
+    var sceneEngine: OpaquePointer?
+    var useCustomLayersPtr: UnsafeMutablePointer<Int32>?
     var spatialDSPs: [OpaquePointer] = []
     var spatialNodes: [AVAudioSourceNode] = []
     var environment: AVAudioEnvironmentNode?
+    var loadedReverbPreset: Int32 = -1
     var outputLimiter: AVAudioUnitEffect?
     var checkDSP: OpaquePointer?
     var checkNode: AVAudioSourceNode?
@@ -31,6 +34,7 @@ private final class EngineResources: @unchecked Sendable {
         stereoSource = nil
         engine = nil
         environment = nil
+        loadedReverbPreset = -1
         outputLimiter = nil
         spatialNodes = []
         if spatialDSPs.isEmpty {
@@ -40,6 +44,12 @@ private final class EngineResources: @unchecked Sendable {
         }
         spatialDSPs = []
         primaryDSP = nil
+        if let sceneEngine { noise_scene_destroy(sceneEngine) }
+        sceneEngine = nil
+        if let useCustomLayersPtr {
+            useCustomLayersPtr.deallocate()
+        }
+        useCustomLayersPtr = nil
         if let checkDSP { noise_destroy(checkDSP) }
         checkDSP = nil
         checkNode = nil
@@ -72,6 +82,7 @@ private final class EngineResources: @unchecked Sendable {
     var engine: AVAudioEngine? { resources.engine }
     var stereoSource: AVAudioSourceNode? { resources.stereoSource }
     var primaryDSP: OpaquePointer? { resources.primaryDSP }
+    var sceneEngine: OpaquePointer? { resources.sceneEngine }
     var spatialDSPs: [OpaquePointer] { resources.spatialDSPs }
     var spatialNodes: [AVAudioSourceNode] { resources.spatialNodes }
     var environment: AVAudioEnvironmentNode? { resources.environment }
@@ -80,6 +91,10 @@ private final class EngineResources: @unchecked Sendable {
     var checkNode: AVAudioSourceNode? { resources.checkNode }
     var isRunning: Bool { resources.engine?.isRunning == true }
     private(set) var sampleRate = 0.0
+
+    func setUseCustomLayerMode(_ custom: Bool) {
+        resources.useCustomLayersPtr?.pointee = custom ? 1 : 0
+    }
 
     #if os(macOS)
     private(set) var outputDeviceID = AudioDeviceID(0)
@@ -182,6 +197,46 @@ private final class EngineResources: @unchecked Sendable {
                 Self.zeroBuffers(list)
             }
             noise_render(pointer, data.assumingMemoryBound(to: Float.self), nil, frames)
+            return noErr
+        }
+    }
+
+    nonisolated private static func productMonoSource(
+        sceneEngine: OpaquePointer,
+        channelIndex: Int32,
+        fallbackPointer: OpaquePointer,
+        useCustomFlag: UnsafeMutablePointer<Int32>,
+        format: AVAudioFormat
+    ) -> AVAudioSourceNode {
+        AVAudioSourceNode(format: format) { isSilence, timestamp, frameCount, buffers in
+            let list = UnsafeMutableAudioBufferListPointer(buffers)
+            guard !list.isEmpty else {
+                isSilence.pointee = true
+                return kAudio_ParamError
+            }
+            guard list.count == 1, let data = list[0].mData else {
+                Self.zeroBuffers(list)
+                isSilence.pointee = true
+                return kAudio_ParamError
+            }
+            let stride = UInt32(MemoryLayout<Float>.stride)
+            let capacityFrames = list[0].mDataByteSize / stride
+            let frames = min(frameCount, capacityFrames)
+            guard frames > 0 else {
+                Self.zeroBuffers(list)
+                isSilence.pointee = true
+                return noErr
+            }
+            if frames < frameCount {
+                Self.zeroBuffers(list)
+            }
+            let out = data.assumingMemoryBound(to: Float.self)
+            if useCustomFlag.pointee != 0 {
+                noise_render(fallbackPointer, out, nil, frames)
+            } else {
+                let sampleTime = Int64(timestamp.pointee.mSampleTime.rounded())
+                noise_scene_render_channel(sceneEngine, channelIndex, sampleTime, out, frames)
+            }
             return noErr
         }
     }
@@ -320,6 +375,17 @@ private final class EngineResources: @unchecked Sendable {
             }
 
             let mono = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1)!
+            if product {
+                guard let sEngine = noise_scene_create(sr, seed) else {
+                    tearDown()
+                    throw NSError(domain: "Still.Audio", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create v3 spatial scene engine."])
+                }
+                resources.sceneEngine = sEngine
+                let flag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+                flag.initialize(to: 0)
+                resources.useCustomLayersPtr = flag
+            }
+
             var pointers = resources.spatialDSPs
             if includeDiagnosticReference {
                 guard let reference = noise_create(sr, seed) else {
@@ -330,12 +396,24 @@ private final class EngineResources: @unchecked Sendable {
                 pointers.append(reference)
             }
 
-            for pointer in pointers {
-                let emitter = Self.monoSource(pointer: pointer, format: mono)
+            for (idx, pointer) in pointers.enumerated() {
+                let isCheck = (pointer == resources.checkDSP)
+                let emitter: AVAudioSourceNode
+                if product, !isCheck, let sEngine = resources.sceneEngine, let flag = resources.useCustomLayersPtr {
+                    emitter = Self.productMonoSource(
+                        sceneEngine: sEngine,
+                        channelIndex: Int32(idx),
+                        fallbackPointer: pointer,
+                        useCustomFlag: flag,
+                        format: mono
+                    )
+                } else {
+                    emitter = Self.monoSource(pointer: pointer, format: mono)
+                }
                 newEngine.attach(emitter)
                 newEngine.connect(emitter, to: space, fromBus: 0, toBus: space.nextAvailableInputBus, format: mono)
                 Self.configureSpatialEmitter(emitter)
-                if pointer == resources.checkDSP {
+                if isCheck {
                     resources.checkNode = emitter
                 } else {
                     resources.spatialNodes.append(emitter)
@@ -366,6 +444,34 @@ private final class EngineResources: @unchecked Sendable {
         }
         if let checkNode, checkNode.reverbBlend != blend {
             checkNode.reverbBlend = blend
+        }
+    }
+
+    func applySceneReverb(layout: StillSceneLayout, emitterBlends: [Float]) {
+        guard let environment else { return }
+        let enabled = layout.reverbEnable != 0
+        if enabled && resources.loadedReverbPreset != layout.reverbPreset {
+            let preset: AVAudioUnitReverbPreset
+            switch layout.reverbPreset {
+            case 1: preset = .mediumRoom
+            case 2: preset = .largeRoom
+            case 3: preset = .mediumHall
+            default: preset = .smallRoom
+            }
+            environment.reverbParameters.loadFactoryReverbPreset(preset)
+            resources.loadedReverbPreset = layout.reverbPreset
+        }
+        if environment.reverbParameters.level != layout.reverbLevelDB {
+            environment.reverbParameters.level = layout.reverbLevelDB
+        }
+        if environment.reverbParameters.enable != enabled {
+            environment.reverbParameters.enable = enabled
+        }
+        for (i, node) in spatialNodes.enumerated() {
+            let blend = (enabled && i < emitterBlends.count) ? emitterBlends[i] : 0
+            if node.reverbBlend != blend {
+                node.reverbBlend = blend
+            }
         }
     }
 

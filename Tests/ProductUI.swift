@@ -3,7 +3,7 @@ import SwiftUI
 import Vision
 
 // Native offscreen snapshots + visible-copy checks across Light Mode, Dark Mode,
-// narrow/wide windows, all five scenes, and Accessibility Large Text.
+// narrow/wide windows, all 8 signed-off scenes, 3 sliders, and Accessibility Large Text.
 @main struct ProductUI {
     @MainActor static func main() throws {
         _ = NSApplication.shared
@@ -16,16 +16,16 @@ import Vision
             else { UserDefaults.standard.removeObject(forKey: ScenePreferences.key) }
         }
 
-        let cases: [(name: String, width: Double, height: Double, large: Bool, dark: Bool, scene: SoundScene, timer: Int)] = [
-            ("375-veil-se-light", 375.0, 760.0, false, false, .veil, 0),
-            ("393-veil-light", 393.0, 752.0, false, false, .veil, 0),
-            ("393-ember-dark", 393.0, 752.0, false, true, .ember, 15),
-            ("393-cabin-dark", 393.0, 752.0, false, true, .cabin, 30),
-            ("640-canopy-light", 640.0, 880.0, false, false, .canopy, 0),
-            ("768-undertow-ipad-portrait", 768.0, 1024.0, false, false, .undertow, 0),
-            ("1024-canopy-ipad-landscape", 1024.0, 768.0, false, false, .canopy, 0),
-            ("1024-cabin-ipad-landscape", 1024.0, 768.0, false, true, .cabin, 30),
-            ("393-ember-large", 393.0, 1600.0, true, false, .ember, 30)
+        let cases: [(name: String, width: Double, height: Double, large: Bool, dark: Bool, scene: SoundScene, timer: Int, checkAllScenes: Bool)] = [
+            ("375-veil-se-light", 375.0, 820.0, false, false, .veil, 0, false),
+            ("393-rain-dark", 393.0, 820.0, false, true, .rain, 15, false),
+            ("393-cabin-dark", 393.0, 820.0, false, true, .cabin, 30, false),
+            ("640-steam-light", 640.0, 1140.0, false, false, .steam, 0, true),
+            ("768-undertow-ipad-portrait", 768.0, 1024.0, false, false, .undertow, 0, true),
+            ("1024-canopy-ipad-landscape", 1024.0, 768.0, false, false, .canopy, 0, true),
+            ("1024-drift-ipad-landscape", 1024.0, 768.0, false, true, .drift, 30, true),
+            ("1024-train-ipad-landscape", 1024.0, 768.0, false, true, .train, 0, true),
+            ("393-rain-large", 393.0, 2200.0, true, false, .rain, 30, true)
         ]
 
         for item in cases {
@@ -79,11 +79,15 @@ import Vision
                 }
             }
 
-            let expected = [
-                "Veil", "Cabin", "Ember", "Canopy", "Undertow", "Still", "Play", "Sleep timer",
+            var expected = [
+                item.scene.name, "Still", "Play", "Sleep timer",
                 item.scene.primaryControl.label,
-                item.scene.secondaryControl.label
+                item.scene.secondaryControl.label,
+                item.scene.tertiaryControl.label
             ]
+            if item.checkAllScenes {
+                expected += ["Veil", "Cabin", "Canopy", "Undertow", "Rain", "Steam", "Drift", "Train"]
+            }
             for label in expected {
                 if !labels.localizedCaseInsensitiveContains(label) {
                     throw NSError(
@@ -96,7 +100,7 @@ import Vision
 
             precondition(!model.playing)
             window.close()
-            print("PASS \(item.name) layout: all 5 scenes, sliders and \(item.dark ? "Dark" : "Light") appearance verified")
+            print("PASS \(item.name) layout: 3 sliders, scene artwork, and \(item.dark ? "Dark" : "Light") appearance verified")
         }
     }
 }
