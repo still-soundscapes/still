@@ -17,7 +17,7 @@ One real-time graph serves iPhone and iPad (plus macOS development builds):
 - **Lock-free control bridge:** Parameter updates cross from the Swift main actor to the C++ audio render callbacks via a 64-slot lock-free SPSC ring buffer (`std::atomic<uint32_t>`).
 
 ## Procedural C++17 DSP (`Sources/NoiseDSP/`)
-- **8 Still v3 worlds (`StillV3Worlds.h`):** Veil, Cabin, Canopy, Undertow, Rain, Steam, Drift, and Train — each synthesizes 12 independent spatial emitter streams across 44.1, 48, and 96 kHz (up to 192 kHz callbacks).
+- **8 Still v3 worlds (`Sources/NoiseDSP/Worlds/*.h`):** Veil, Cabin, Canopy, Undertow, Rain, Steam, Drift, and Train — built on shared primitives (`DSPPrimitives.h`) and orchestrated by the lock-free ring-buffer host (`SceneEngineHost.h`). Each synthesizes 12 independent spatial emitter streams across 44.1, 48, and 96 kHz (up to 192 kHz callbacks).
 - **Smooth scene transitions:** Switching scenes runs a 180 ms equal-power crossfade, reversing smoothly on A→B→A and deferring third-scene requests until the active crossfade completes. Immediate pause marks a reset epoch so lagging emitters discard pre-pause ring-buffer samples and snap cleanly on resume.
 - **Visual telemetry:** Relaxed atomics expose smoothed low/mid/high energy, transient pulse, and envelope depth for foreground SwiftUI `Canvas` artwork only (0 Hz when locked or Reduce Motion is active).
 

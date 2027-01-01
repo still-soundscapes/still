@@ -46,7 +46,13 @@ import NoiseDSP
             // Render past the 60 s timer (2880 * 1024 / 48000 = 61.44 s).
             for _ in 0..<2880 { _ = try model.renderOffline() }
             model.pollPlaybackStatus()
-            try require(!model.playing && model.remaining == 0, "H1-A: poll must pause at timer expiry")
+            try require(!model.playing && model.playbackState == .expired && model.remaining == 0,
+                        "H1-A: poll must pause and mark .expired at timer expiry")
+            try require(!model.spatialRenderingActive, "H1-A: poll expiry must stop spatialRenderingActive")
+            try require(!model.hasCountdownTimer && model.countdownTimerMode == 0 && model.movementTimerInterval == 0,
+                        "H1-A: poll expiry must cancel countdown and motion timers")
+            let expiredRate = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double
+            try require(expiredRate == 0.0, "H1-A: poll expiry must set Now Playing rate to 0.0 (got \(String(describing: expiredRate)))")
 
             model.outputRouteChanged()
             try require(!model.playing, "H1-A: route change stays paused")
@@ -75,7 +81,7 @@ import NoiseDSP
             for _ in 0..<2880 { _ = try model.renderOffline() }
 
             model.outputRouteChanged()
-            try require(!model.playing, "H1-B: route change pauses")
+            try require(!model.playing && model.playbackState == .expired, "H1-B: route change preserves .expired state")
 
             model.play()
             try require(model.playing && model.remaining >= 59.0, "H1-B: Play after expiry + direct route change must reset timer")
@@ -206,6 +212,18 @@ import NoiseDSP
         let secondDelay = model.countdownOneShotDelay ?? 0
         try require(secondDelay > 29.0 && secondDelay < 33.0,
                     "M2: entering background must compute fireIn from fresh DSP (~31s), got \(secondDelay)")
+
+        // Render past the remaining ~30 s without polling, then re-enter background:
+        // syncTimers() must immediately catch expiry, cancel countdown timer, and update Now Playing.
+        model.setBackgrounded(false)
+        for _ in 0..<1500 { _ = try model.renderOffline() }
+        model.setBackgrounded(true)
+        try require(!model.playing && model.playbackState == .expired && !model.spatialRenderingActive,
+                    "M2: background sync after expiry must pause cleanly into .expired")
+        try require(!model.hasCountdownTimer && model.countdownTimerMode == 0 && model.movementTimerInterval == 0,
+                    "M2: background sync after expiry must clear countdown and motion timers")
+        let bgRate = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double
+        try require(bgRate == 0.0, "M2: background expiry must update Now Playing rate to 0.0")
 
         print("PASS M2 pause() and background one-shot refresh remaining from DSP (\(resumedDelay)s, \(secondDelay)s)")
     }
@@ -495,10 +513,11 @@ import NoiseDSP
             defer { model.tearDown() }
             model.play()
             model.handleInterruptionForTesting(began: true)
-            try require(!model.playing, "Interruption began pauses playback")
+            try require(model.playbackState == .interrupted(resumeOnEnd: true), "Interruption began captures resume intent")
             model.pause(immediate: true)
+            try require(model.playbackState == .idle, "Explicit pause during interruption transitions to .idle")
             model.handleInterruptionForTesting(began: false, shouldResume: true)
-            try require(!model.playing, "Explicit pause during interruption must cancel auto-resume")
+            try require(!model.playing && model.playbackState == .idle, "Explicit pause during interruption must cancel auto-resume")
         }
         // Case C: normal interruption during active playback auto-resumes when shouldResume=true.
         do {
@@ -550,6 +569,9 @@ import NoiseDSP
         settledRMS /= 10.0
 
         model.pause(immediate: false)
+        try require(model.playbackState == .fadingOut(cushioned: true), "Smooth pause must enter .fadingOut(cushioned: true)")
+        model.pause(immediate: false)
+        try require(model.playbackState == .fadingOut(cushioned: true), "Repeated smooth pause must keep .fadingOut(cushioned: true)")
         try require(model.highVolumeCushionActive, "Smooth pause must keep cushion active during fade-out")
         model.handleSystemVolumeChangeForTesting(0.40)
         model.handleSystemVolumeChangeForTesting(0.95)
@@ -593,6 +615,68 @@ import NoiseDSP
         print("PASS route-loss detection and nearestTimer safety")
     }
 
+    // Regression: direct configuration rebuild during post-expiry or mid-fade stop delay,
+    // and preserving .expired across media reset after route teardown.
+    @MainActor static func testRebuildAndMediaResetStateTransitions() throws {
+        // Case 1: poll expiry schedules delayed stop task; direct rebuildIfNeeded() cancels it and cleans up.
+        do {
+            let model = makeOfflineModel(timer: 1)
+            defer { model.tearDown() }
+            model.play()
+            for _ in 0..<2880 { _ = try model.renderOffline() }
+            model.pollPlaybackStatus()
+            try require(model.playbackState == .expired && model.hasPendingStopTask,
+                        "Expected .expired with pending stopTask after poll expiry")
+            model.rebuildIfNeeded()
+            try require(model.playbackState == .expired && !model.hasPendingStopTask && model.audioEngine.engine == nil,
+                        "Direct expired rebuild must cancel stopTask, preserve .expired, and tear down engine")
+            try require(!model.hasCountdownTimer && model.countdownTimerMode == 0 && model.movementTimerInterval == 0,
+                        "Direct expired rebuild must leave timers stopped")
+            let rate = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double
+            try require(rate == 0.0, "Direct expired rebuild must keep Now Playing rate at 0.0")
+            try require(model.play() && model.remaining >= 59.0, "Explicit Play after direct expired rebuild starts fresh timer")
+            var maxRMS = 0.0
+            for _ in 0..<24 { maxRMS = max(maxRMS, rms(of: try model.renderOffline())) }
+            try require(maxRMS > 0.001, "Explicit Play after direct expired rebuild must produce audio")
+        }
+
+        // Case 2: expiry -> route rebuild -> media reset preserves .expired so background Play resets full timer.
+        do {
+            let model = makeOfflineModel(timer: 1)
+            defer { model.tearDown() }
+            model.play()
+            for _ in 0..<2880 { _ = try model.renderOffline() }
+            model.outputRouteChanged()
+            try require(model.playbackState == .expired && model.audioEngine.engine == nil,
+                        "Expected .expired with torn-down engine after expiry + route change")
+            model.triggerResetMediaForTesting()
+            try require(model.playbackState == .expired && model.activeError == .mediaReset,
+                        "Media reset must preserve existing .expired state when engine is already torn down")
+            model.backgroundStateProvider = { true }
+            try require(model.play() && model.playing && model.remaining >= 59.0,
+                        "Background Play after expiry -> route rebuild -> media reset must reset timer")
+            let delay = model.countdownOneShotDelay ?? 0
+            try require(delay > 59.0 && delay < 63.0,
+                        "Background one-shot delay must be ~61s, not 2s (got \(delay))")
+        }
+
+        // Case 3: mid-fade rebuild clears pending stopTask, cushion, and transitions .fadingOut -> .idle.
+        do {
+            let model = makeOfflineModel(timer: 0)
+            defer { model.tearDown() }
+            model.play()
+            model.setCushionTriggerVolumeForTesting(0.80)
+            model.setHighVolumeCushionForTesting(true)
+            model.pause(immediate: false)
+            try require(model.playbackState == .fadingOut(cushioned: true) && model.hasPendingStopTask,
+                        "Expected .fadingOut(cushioned: true) with pending stopTask")
+            model.rebuildIfNeeded()
+            try require(model.playbackState == .idle && !model.hasPendingStopTask && !model.highVolumeCushionActive && model.audioEngine.engine == nil,
+                        "Mid-fade rebuild must cancel stopTask, drop cushion, enter .idle, and tear down engine")
+        }
+        print("PASS rebuild during expiry/mid-fade and media reset preserving .expired")
+    }
+
     @MainActor static func main() async throws {
         let defaults = UserDefaults.standard
         let saved = defaults.data(forKey: ScenePreferences.key)
@@ -621,6 +705,7 @@ import NoiseDSP
         try testInterruptionRecoveryGuards()
         try testPausePreservesVolumeCushion()
         try testRouteLossAndNearestTimer()
+        try testRebuildAndMediaResetStateTransitions()
         print("PASS AudioLifecycle suite")
     }
 }

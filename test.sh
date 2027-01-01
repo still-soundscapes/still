@@ -9,6 +9,8 @@ cxx=(clang++ -std=c++17 -O3 -pthread -I Sources/NoiseDSP/include)
 if [ "$(uname -s)" = "Darwin" ] && command -v swiftc >/dev/null 2>&1; then
  swiftc -D AUDIO_TESTING -parse-as-library -module-cache-path .test-build/clang-cache -I Sources/NoiseDSP/include \
   Sources/Still/SceneConfiguration.swift \
+  Sources/Still/PlaybackScheduler.swift \
+  Sources/Still/NowPlayingCoordinator.swift \
   Sources/Still/SpatialAudioEngine.swift \
   Sources/Still/AudioModel.swift \
   Tests/AudioLifecycle.swift \

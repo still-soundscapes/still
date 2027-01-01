@@ -1,8 +1,80 @@
 import SwiftUI
+import NoiseDSP
 #if os(iOS)
 import AVKit
 import UIKit
 #endif
+
+struct SceneHeroTitleStack: View {
+    let scene: SoundScene
+    let palette: ScenePalette
+    let contrast: ColorSchemeContrast
+    var showScrim: Bool = true
+    var titleColor: Color? = nil
+    var subtitleColor: Color? = nil
+    var titleOpacity: Double = 1.0
+    var subtitleOpacity: Double = 1.0
+
+    var body: some View {
+        let liftTitle = scene != .veil && scene != .cabin
+        VStack(spacing: 4) {
+            Text(scene.name)
+                .font(.system(.largeTitle, design: .serif).weight(.medium))
+                .tracking(-0.4)
+                .foregroundStyle(titleColor ?? palette.heroInk)
+                .opacity(titleOpacity)
+            Text(scene.detail)
+                .font(.subheadline)
+                .foregroundStyle(subtitleColor ?? palette.heroSubtleInk)
+                .opacity(subtitleOpacity)
+        }
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 12)
+        .background {
+            if showScrim {
+                HeroScrim(color: palette.heroTop, contrast: contrast)
+            }
+        }
+        .padding(.bottom, liftTitle ? 18 : 0)
+    }
+}
+
+struct SceneHeroBanner: View {
+    let scene: SoundScene
+    let controls: SceneControls
+    let playing: Bool
+    let palette: ScenePalette
+    let contrast: ColorSchemeContrast
+    var minHeight: CGFloat = 156
+    var telemetryProvider: () -> NoiseVisualTelemetry = { NoiseVisualTelemetry() }
+    var previewPhase: TimeInterval? = nil
+    var hideText: Bool = false
+
+    var body: some View {
+        SceneHeroTitleStack(
+            scene: scene,
+            palette: palette,
+            contrast: contrast,
+            showScrim: true,
+            titleOpacity: hideText ? 0 : 1,
+            subtitleOpacity: hideText ? 0 : 1
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        .frame(maxWidth: .infinity, minHeight: minHeight)
+        .background {
+            SceneHeroArtwork(
+                scene: scene,
+                controls: controls,
+                playing: playing,
+                telemetryProvider: telemetryProvider,
+                previewPhase: previewPhase
+            )
+        }
+        .clipped()
+    }
+}
 
 struct HeroScrim: View {
     let color: Color
@@ -116,34 +188,16 @@ struct ContentView: View {
     // MARK: - Focal Hero Stage (Scene Artwork + Playback Dock)
 
     private func heroStage(artHeight: CGFloat) -> some View {
-        let liftTitle = model.preferences.scene != .veil && model.preferences.scene != .cabin
-        return VStack(spacing: 0) {
-            VStack(spacing: 4) {
-                Text(model.title)
-                    .font(.system(.largeTitle, design: .serif).weight(.medium))
-                    .tracking(-0.4)
-                Text(model.subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(palette.heroSubtleInk)
-            }
-            .foregroundStyle(palette.heroInk)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
-            .background { HeroScrim(color: palette.heroTop, contrast: contrast) }
-            .padding(.bottom, liftTitle ? 18 : 0)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-            .frame(maxWidth: .infinity, minHeight: artHeight)
-            .background {
-                SceneHeroArtwork(
-                    scene: model.preferences.scene,
-                    controls: model.preferences.activeControls,
-                    playing: model.playing,
-                    telemetryProvider: { model.visualTelemetry() }
-                )
-            }
-            .clipped()
+        VStack(spacing: 0) {
+            SceneHeroBanner(
+                scene: model.preferences.scene,
+                controls: model.preferences.activeControls,
+                playing: model.playing,
+                palette: palette,
+                contrast: contrast,
+                minHeight: artHeight,
+                telemetryProvider: { model.visualTelemetry() }
+            )
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
@@ -322,15 +376,16 @@ struct ContentView: View {
     }
 
     private func timerMenu(showIcon: Bool, compact: Bool) -> some View {
-        Menu {
-            ForEach(ScenePreferences.timers, id: \.self) { minutes in
+        let current = SleepTimerDuration(rawValue: model.preferences.timer) ?? .keepPlaying
+        return Menu {
+            ForEach(SleepTimerDuration.allCases) { duration in
                 Button {
-                    model.setTimer(minutes)
+                    model.setTimer(duration.minutes)
                 } label: {
-                    if model.preferences.timer == minutes {
-                        Label(timerLabel(for: minutes), systemImage: "checkmark")
+                    if current == duration {
+                        Label(duration.label, systemImage: "checkmark")
                     } else {
-                        Text(timerLabel(for: minutes))
+                        Text(duration.label)
                     }
                 }
             }
@@ -341,7 +396,7 @@ struct ContentView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(palette.accent)
                 }
-                Text(compact ? compactTimerLabel(for: model.preferences.timer) : timerLabel(for: model.preferences.timer))
+                Text(compact ? current.compactLabel : current.label)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(surface.ink)
                     .multilineTextAlignment(.leading)
@@ -357,13 +412,7 @@ struct ContentView: View {
         }
         .buttonStyle(QuietPressStyle(scale: 0.98))
         .accessibilityLabel("Sleep timer")
-        .accessibilityValue(timerLabel(for: model.preferences.timer))
-    }
-
-    private func compactTimerLabel(for minutes: Int) -> String {
-        if minutes == 0 { return String(localized: "No timer") }
-        if minutes < 60 { return String(localized: "\(minutes) min") }
-        return String(localized: "\(minutes / 60) hr")
+        .accessibilityValue(current.label)
     }
 
     private var headTrackingToggle: some View {
@@ -380,14 +429,6 @@ struct ContentView: View {
         .frame(minHeight: 44)
         .accessibilityLabel("Head tracking")
         .accessibilityHint("Keeps the 3D soundscape anchored in space as you turn your head. Turn off when lying down.")
-    }
-
-    private func timerLabel(for minutes: Int) -> String {
-        if minutes == 0 { return String(localized: "Keep playing") }
-        if minutes < 60 { return String(localized: "\(minutes) minutes") }
-        let hours = minutes / 60
-        if hours == 1 { return String(localized: "1 hour") }
-        return String(localized: "\(hours) hours")
     }
 
     // MARK: - Categorized Native Inset Scene List (8 Signed-Off Soundscapes)

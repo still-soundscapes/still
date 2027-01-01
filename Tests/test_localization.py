@@ -183,6 +183,27 @@ class LocalizationAndContrastTests(unittest.TestCase):
         self.assertGreaterEqual(_contrast(light_track_std, light_card), 3.0)
         self.assertGreaterEqual(_contrast(light_track_high, light_card), 4.5)
 
+    def test_app_intent_enums_match_domain_enums(self):
+        cfg = (ROOT / 'Sources/Still/SceneConfiguration.swift').read_text(encoding='utf-8')
+        intents = (ROOT / 'Sources/Still/StillIntents.swift').read_text(encoding='utf-8')
+
+        def extract_cases(source, enum_name):
+            m = re.search(rf'enum {enum_name}:.*?\n\}}', source, re.S)
+            self.assertIsNotNone(m, f'Missing enum {enum_name}')
+            names = []
+            for line in m.group(0).splitlines():
+                stripped = line.strip()
+                if stripped.startswith('case ') and ':' not in stripped:
+                    decl = stripped[len('case '):]
+                    for part in decl.split(','):
+                        name = part.split('=')[0].strip()
+                        if name:
+                            names.append(name)
+            return names
+
+        self.assertEqual(extract_cases(intents, 'SoundSceneAppEnum'), extract_cases(cfg, 'SoundScene'))
+        self.assertEqual(extract_cases(intents, 'SleepTimerAppEnum'), extract_cases(cfg, 'SleepTimerDuration'))
+
 
 if __name__ == '__main__':
     unittest.main()

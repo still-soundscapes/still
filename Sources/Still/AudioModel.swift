@@ -34,29 +34,32 @@ enum AudioError: Equatable {
     }
 }
 
-// Holds nonisolated cleanup handles so AudioModel deinit leaves no leaked timers,
-// notification observers, or remote command targets.
-private final class LifecycleHandles {
-    var movementTimer: Timer?
-    var countdownTimer: Timer?
+// Explicit lifecycle state prevents invalid combinations (such as dropping the volume
+// cushion mid-fade or auto-resuming after an explicit Pause or timer expiry).
+enum PlaybackState: Equatable {
+    case idle
+    case playing(cushioned: Bool)
+    case fadingOut(cushioned: Bool)
+    case interrupted(resumeOnEnd: Bool)
+    case expired
+}
+
+// Holds nonisolated notification and KVO observer handles so AudioModel deinit cleans up safely on main.
+private final class ObserverHandles: @unchecked Sendable {
     var observers: [NSObjectProtocol] = []
-    var remoteTargets: [(MPRemoteCommand, Any)] = []
     #if os(iOS)
     var volumeObserver: NSKeyValueObservation?
     #endif
 
-    deinit {
-        movementTimer?.invalidate()
-        countdownTimer?.invalidate()
+    func removeAll() {
         #if os(iOS)
         volumeObserver?.invalidate()
+        volumeObserver = nil
         #endif
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
-        for (command, target) in remoteTargets {
-            command.removeTarget(target)
-        }
+        observers.removeAll()
     }
 }
 
@@ -70,18 +73,23 @@ private final class LifecycleHandles {
     var enableLifecycleInOfflineMode = false
     var backgroundStateProvider: (() -> Bool)?
     var testRouteQueryOverride: (() -> (name: String, deviceChanged: Bool, isBuiltInSpeaker: Bool))?
-    var hasCountdownTimer: Bool { lifecycle.countdownTimer != nil }
-    var countdownTimerMode: Int { scheduledCountdownMode }
-    var countdownOneShotDelay: TimeInterval? { lastScheduledOneShotDelay }
-    var movementTimerInterval: TimeInterval { scheduledMovementInterval }
-    var hasClaimedNowPlaying: Bool { nowPlayingClaimed }
+    var hasCountdownTimer: Bool { scheduler.hasCountdownTimer }
+    var countdownTimerMode: Int { scheduler.countdownMode }
+    var countdownOneShotDelay: TimeInterval? { scheduler.oneShotDelay }
+    var movementTimerInterval: TimeInterval { scheduler.movementInterval }
+    var hasClaimedNowPlaying: Bool { nowPlaying.hasClaimed }
     var pendingPreferencesPersist: Bool { preferencesDirty }
+    var hasPendingStopTask: Bool { stopTask != nil }
     func triggerResetMediaForTesting() { resetMedia() }
     func handleInterruptionForTesting(began: Bool, shouldResume: Bool = false) {
         handleInterruption(began: began, shouldResume: shouldResume)
     }
     func setHighVolumeCushionForTesting(_ active: Bool) {
-        highVolumeCushionActive = active
+        switch playbackState {
+        case .playing: playbackState = .playing(cushioned: active)
+        case .fadingOut: playbackState = .fadingOut(cushioned: active)
+        default: break
+        }
     }
     func setCushionTriggerVolumeForTesting(_ volume: Float) {
         cushionTriggerVolume = volume
@@ -108,14 +116,25 @@ private final class LifecycleHandles {
         }
     }
 
+    @Published private(set) var playbackState: PlaybackState = .idle
     @Published var spatialRenderingActive = false
     @Published private(set) var outputDeviceName = "No output device"
     @Published private(set) var isBuiltInSpeaker = false
-    @Published private(set) var highVolumeCushionActive = false
-    @Published var playing = false
     @Published private(set) var activeError: AudioError?
     @Published var sampleRate = 0.0
     @Published var remaining = -1.0
+
+    var playing: Bool {
+        if case .playing = playbackState { return true }
+        return false
+    }
+
+    var highVolumeCushionActive: Bool {
+        switch playbackState {
+        case .playing(let cushioned), .fadingOut(let cushioned): return cushioned
+        default: return false
+        }
+    }
 
     var error: String? {
         get { activeError?.message }
@@ -127,7 +146,8 @@ private final class LifecycleHandles {
     }
 
     var nowPlayingArtworkProvider: ((SoundScene) -> MPMediaItemArtwork?)? {
-        didSet { nowPlayingArtworkCache.removeAll() }
+        get { nowPlaying.artworkProvider }
+        set { nowPlaying.artworkProvider = newValue }
     }
 
     let audioEngine = SpatialAudioEngine()
@@ -135,49 +155,13 @@ private final class LifecycleHandles {
     var scenePositions: [AVAudio3DPoint] = []
     var sceneMotionTime = 0.0
     var offlineRendering = false
+
+    private let scheduler = PlaybackScheduler()
+    private let nowPlaying = NowPlayingCoordinator()
+    private let observers = ObserverHandles()
     private let seed: UInt64 = 2026
     private var currentSceneLayout = StillSceneLayout()
-
-    func visualTelemetry() -> NoiseVisualTelemetry {
-        guard playing, let sEngine = audioEngine.sceneEngine else {
-            return NoiseVisualTelemetry()
-        }
-        return noise_scene_telemetry(sEngine)
-    }
-
-    private func dspTimerRevision() -> UInt32 {
-        audioEngine.sceneEngine.map { noise_scene_timer_revision($0) } ?? 0
-    }
-
-    private func dspRemaining() -> Double {
-        audioEngine.sceneEngine.map { noise_scene_remaining($0) } ?? -1
-    }
-
-    private func dspFinished() -> Bool {
-        audioEngine.sceneEngine.map { noise_scene_finished($0) != 0 } ?? false
-    }
-
-    private func isDSPExpired() -> Bool {
-        audioEngine.hasActiveDSP && dspTimerRevision() == timerRevision && dspFinished()
-    }
-
-    private func cancelStopTask() {
-        stopTask?.cancel()
-        stopTask = nil
-    }
-
-    private func cancelSendRetry() {
-        sendRetryTask?.cancel()
-        sendRetryTask = nil
-    }
-
-    private let lifecycle = LifecycleHandles()
-    private var lastMovementTick: TimeInterval?
     private var sceneMotionSpeed = 1.0
-    private var lastNowPlaying: (title: String, playing: Bool, hasArtwork: Bool)?
-    private var nowPlayingClaimed = false
-    private var nowPlayingArtworkCache: [SoundScene: MPMediaItemArtwork] = [:]
-    private var artworkTask: Task<Void, Never>?
     private var persistPreferencesTask: Task<Void, Never>?
     private var preferencesDirty = false
     private var stopTask: Task<Void, Never>?
@@ -187,25 +171,31 @@ private final class LifecycleHandles {
     private var hasPendingSend = false
     private var timerRevision: UInt32 = 1
     private var timerStartRemaining = -1.0
-    private var timerExpired = false
-    private var lastScheduledOneShotDelay: TimeInterval?
-    private var resumeAfterInterruption = false
     private var rebuilding = false
     private var isBackgrounded = false
-    private var scheduledMovementInterval: TimeInterval = 0
-    private var scheduledCountdownMode: Int = 0 // 0 = off, 1 = foreground 1Hz, 2 = background one-shot
     private let highVolumeThreshold: Float = 0.65
     private var cushionTriggerVolume: Float = 0
     #if os(iOS)
     private var audioSessionActive = false
     #endif
 
+    deinit {
+        let box = observers
+        if Thread.isMainThread {
+            box.removeAll()
+        } else {
+            DispatchQueue.main.async {
+                box.removeAll()
+            }
+        }
+    }
+
     init() {
         preferences = ScenePreferences.load()
         resetTimerCountdown()
         syncBackgroundState()
         #if !AUDIO_TESTING
-        nowPlayingArtworkProvider = { scene in
+        nowPlaying.artworkProvider = { scene in
             SceneArtworkRenderer.nowPlayingArtwork(for: scene)
         }
         #endif
@@ -214,7 +204,11 @@ private final class LifecycleHandles {
         audioEngine.startDeviceMonitoring { [weak self] in
             self?.refreshOutputRoute()
         }
-        configureRemote()
+        nowPlaying.configureRemoteCommands(
+            onPlay: { [weak self] in self?.play() },
+            onPause: { [weak self] in self?.pause() },
+            onToggle: { [weak self] in self?.toggle() }
+        )
         installNotifications()
     }
 
@@ -254,34 +248,6 @@ private final class LifecycleHandles {
         return false
     }
 
-    private func resetTimerCountdown() {
-        timerExpired = false
-        timerStartRemaining = -1
-        timerRevision &+= 1
-        remaining = preferences.timer == 0 ? -1 : Double(preferences.timer * 60)
-        lifecycle.countdownTimer?.invalidate()
-        lifecycle.countdownTimer = nil
-        lastScheduledOneShotDelay = nil
-        scheduledCountdownMode = 0
-    }
-
-    func setTimer(_ minutes: Int) {
-        let clamped = ScenePreferences.nearestTimer(for: minutes)
-        let unchanged = preferences.timer == clamped
-        preferences.timer = clamped
-        if unchanged {
-            resetTimerCountdown()
-            send(updateNowPlaying: false)
-            syncTimers()
-        }
-    }
-
-    func releaseVolumeCushion() {
-        guard playing, highVolumeCushionActive else { return }
-        highVolumeCushionActive = false
-        send()
-    }
-
     // MARK: - Static Spatial Forwarding
 
     static var headTrackingRequested: Bool { SpatialAudioEngine.headTrackingRequested }
@@ -294,7 +260,51 @@ private final class LifecycleHandles {
         SpatialAudioEngine.configureSpatialEmitter(emitter)
     }
 
-    // MARK: - Scene Compilation & Parameter Submission
+    func visualTelemetry() -> NoiseVisualTelemetry {
+        guard playing, let sEngine = audioEngine.sceneEngine else {
+            return NoiseVisualTelemetry()
+        }
+        return noise_scene_telemetry(sEngine)
+    }
+
+    // MARK: - Timer & Preferences
+
+    private func dspTimerRevision() -> UInt32 {
+        audioEngine.sceneEngine.map { noise_scene_timer_revision($0) } ?? 0
+    }
+
+    private func dspRemaining() -> Double {
+        audioEngine.sceneEngine.map { noise_scene_remaining($0) } ?? -1
+    }
+
+    private func dspFinished() -> Bool {
+        audioEngine.sceneEngine.map { noise_scene_finished($0) != 0 } ?? false
+    }
+
+    private func isDSPExpired() -> Bool {
+        audioEngine.hasActiveDSP && dspTimerRevision() == timerRevision && dspFinished()
+    }
+
+    private func resetTimerCountdown() {
+        if playbackState == .expired {
+            playbackState = .idle
+        }
+        timerStartRemaining = -1
+        timerRevision &+= 1
+        remaining = preferences.timer == 0 ? -1 : Double(preferences.timer * 60)
+        scheduler.resetCountdown()
+    }
+
+    func setTimer(_ minutes: Int) {
+        let clamped = ScenePreferences.nearestTimer(for: minutes)
+        let unchanged = preferences.timer == clamped
+        preferences.timer = clamped
+        if unchanged {
+            resetTimerCountdown()
+            send(updateNowPlaying: false)
+            syncTimers()
+        }
+    }
 
     private func schedulePreferencesPersist() {
         preferencesDirty = true
@@ -324,17 +334,26 @@ private final class LifecycleHandles {
         currentSceneLayout = preferences.scene.sceneLayout(controls: preferences.activeControls)
         sceneEmitters = preferences.scene.emitters(controls: preferences.activeControls)
         sceneMotionSpeed = Double(currentSceneLayout.motionSpeed)
-
-        // Pad scenePositions if the new scene has more emitters than currently tracked.
         if scenePositions.count < sceneEmitters.count {
             scenePositions.append(contentsOf: sceneEmitters[scenePositions.count...].map {
                 $0.motion.position(base: $0.position, time: sceneMotionTime)
             })
         }
-
         audioEngine.updateHeadTracking(enabled: preferences.headTracking)
         send()
         syncTimers()
+    }
+
+    // MARK: - DSP Submission
+
+    private func cancelStopTask() {
+        stopTask?.cancel()
+        stopTask = nil
+    }
+
+    private func cancelSendRetry() {
+        sendRetryTask?.cancel()
+        sendRetryTask = nil
     }
 
     func send(updateNowPlaying shouldUpdateNowPlaying: Bool = true) {
@@ -343,20 +362,18 @@ private final class LifecycleHandles {
     }
 
     private func sendInternal(updateNowPlaying shouldUpdateNowPlaying: Bool) {
-        sendRetryTask?.cancel()
-        sendRetryTask = nil
+        cancelSendRetry()
         guard let sEngine = audioEngine.sceneEngine else {
             hasPendingSend = false
             return
         }
         let rawVolume = highVolumeCushionActive ? Self.defaultVolume * 0.40 : Self.defaultVolume
-        let clampedVolume = rawVolume.isFinite ? min(1, max(0, rawVolume)) : 0
         let rawTimerSeconds = Double(preferences.timer * 60)
         let c = preferences.activeControls.clamped
 
         var sc = StillSceneControls()
         sc.sceneId = preferences.scene.dspSceneID
-        sc.volume = clampedVolume
+        sc.volume = rawVolume.isFinite ? min(1, max(0, rawVolume)) : 0
         sc.primary = c.primary
         sc.secondary = c.secondary
         sc.tertiary = c.tertiary
@@ -389,11 +406,13 @@ private final class LifecycleHandles {
     // MARK: - Playback Lifecycle
 
     func toggle() {
-        if playing {
-            pause()
-        } else {
-            play()
-        }
+        if playing { pause() } else { play() }
+    }
+
+    func releaseVolumeCushion() {
+        guard case .playing(cushioned: true) = playbackState else { return }
+        playbackState = .playing(cushioned: false)
+        send()
     }
 
     private func syncBackgroundState() {
@@ -421,10 +440,10 @@ private final class LifecycleHandles {
     }
 
     private func abortAutomaticPlaybackForRouteLoss() {
-        resumeAfterInterruption = false
-        playing = false
+        if playbackState != .expired {
+            playbackState = .idle
+        }
         spatialRenderingActive = false
-        highVolumeCushionActive = false
         if !rebuilding && audioEngine.engine != nil {
             outputRouteChanged()
         } else {
@@ -446,7 +465,10 @@ private final class LifecycleHandles {
             abortAutomaticPlaybackForRouteLoss()
             return false
         }
+        let wasExpiredBeforePlay = (playbackState == .expired)
+        var didResetExpiredTimer = false
         do {
+            var shouldCushion = false
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
@@ -461,13 +483,11 @@ private final class LifecycleHandles {
             let currentVolume = session.outputVolume
             if !isBuiltInSpeaker && currentVolume > highVolumeThreshold {
                 cushionTriggerVolume = currentVolume
-                highVolumeCushionActive = true
-            } else {
-                highVolumeCushionActive = false
+                shouldCushion = true
             }
             #endif
-            if timerExpired || dspFinished() {
-                timerExpired = false
+            if playbackState == .expired || dspFinished() {
+                didResetExpiredTimer = true
                 timerStartRemaining = -1
                 timerRevision &+= 1
                 remaining = preferences.timer == 0 ? -1 : Double(preferences.timer * 60)
@@ -479,7 +499,7 @@ private final class LifecycleHandles {
                 try buildEngine()
                 #endif
             }
-            playing = true
+            playbackState = .playing(cushioned: shouldCushion)
             send(updateNowPlaying: false)
             try audioEngine.engine?.start()
             if hasPendingSend {
@@ -487,15 +507,14 @@ private final class LifecycleHandles {
             }
             spatialRenderingActive = audioEngine.isRunning && audioEngine.isSpatialGraph
             activeError = nil
-            nowPlayingClaimed = true
+            nowPlaying.claim()
             updateNowPlaying()
             syncTimers()
             return true
         } catch {
             cancelSendRetry()
             spatialRenderingActive = false
-            highVolumeCushionActive = false
-            playing = false
+            playbackState = (wasExpiredBeforePlay && !didResetExpiredTimer) ? .expired : .idle
             send(updateNowPlaying: false)
             deactivateAudioSessionIfNeeded()
             updateNowPlaying()
@@ -505,33 +524,67 @@ private final class LifecycleHandles {
         }
     }
 
-    func pause(immediate: Bool = false, clearInterruptionResume: Bool = true) {
-        if clearInterruptionResume {
-            resumeAfterInterruption = false
-        }
-        refreshRemainingFromDSP()
+    func pause(immediate: Bool = false) {
+        let previous = playbackState
+        let expired = refreshRemainingFromDSP()
         flushPreferences()
         spatialRenderingActive = false
-        playing = false
-        // Preserve highVolumeCushionActive through the fade-out so pausing never jumps louder.
+
+        // Preserve an active smooth fade-out task on repeated non-immediate Pause calls
+        // so the stop task completes and deactivates the iOS audio session cleanly.
+        if !immediate && stopTask != nil {
+            switch previous {
+            case .fadingOut:
+                if expired { playbackState = .expired }
+                updateNowPlaying()
+                syncTimers()
+                return
+            case .expired:
+                updateNowPlaying()
+                syncTimers()
+                return
+            default:
+                break
+            }
+        }
+
+        let shouldFade: Bool
+        if expired || previous == .expired {
+            playbackState = .expired
+            shouldFade = !immediate && audioEngine.isRunning
+        } else if immediate {
+            playbackState = .idle
+            shouldFade = false
+        } else if case .playing(let cushioned) = previous {
+            // Preserve cushion through fade-out so pausing never jumps louder.
+            playbackState = .fadingOut(cushioned: cushioned)
+            shouldFade = true
+        } else {
+            playbackState = .idle
+            shouldFade = false
+        }
+
         send(updateNowPlaying: false)
         cancelStopTask()
         updateNowPlaying()
         syncTimers()
-        if immediate {
+        if !shouldFade {
             cancelSendRetry()
             audioEngine.engine?.pause()
             audioEngine.markScenePaused()
-            highVolumeCushionActive = false
+            deactivateAudioSessionIfNeeded()
             return
         }
         stopTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard !Task.isCancelled, let self, !self.playing else { return }
+            self.stopTask = nil
             self.cancelSendRetry()
             self.audioEngine.engine?.pause()
             self.audioEngine.markScenePaused()
-            self.highVolumeCushionActive = false
+            if case .fadingOut = self.playbackState {
+                self.playbackState = .idle
+            }
             self.deactivateAudioSessionIfNeeded()
         }
     }
@@ -552,10 +605,8 @@ private final class LifecycleHandles {
 
     func tearDown() {
         flushPreferences()
-        sendRetryTask?.cancel()
-        sendRetryTask = nil
-        artworkTask?.cancel()
-        artworkTask = nil
+        cancelSendRetry()
+        nowPlaying.cancelArtwork()
         hasPendingSend = false
         spatialRenderingActive = false
         audioEngine.tearDown()
@@ -563,7 +614,6 @@ private final class LifecycleHandles {
     }
 
     func outputRouteChanged() {
-        resumeAfterInterruption = false
         pause(immediate: true)
         rebuildIfNeeded()
         deactivateAudioSessionIfNeeded()
@@ -577,7 +627,6 @@ private final class LifecycleHandles {
             let dspRem = dspRemaining()
             if dspFinished() || (preferences.timer > 0 && dspRem <= 0) {
                 expired = true
-                timerExpired = true
                 timerStartRemaining = -1
                 remaining = 0
             } else {
@@ -595,25 +644,28 @@ private final class LifecycleHandles {
         rebuilding = true
         defer { rebuilding = false }
         let wasPlaying = playing
-        let expired = snapshotTimerStateBeforeStop()
-        if expired && wasPlaying {
+        let snapshotExpired = snapshotTimerStateBeforeStop()
+        let expired = (playbackState == .expired) || snapshotExpired
+        if !wasPlaying || expired {
             cancelStopTask()
-            resumeAfterInterruption = false
-            highVolumeCushionActive = false
-            playing = false
+            if expired {
+                playbackState = .expired
+            } else if case .fadingOut = playbackState {
+                playbackState = .idle
+            }
         }
         tearDown()
         timerRevision &+= 1
-        if expired && wasPlaying {
+        if wasPlaying && !expired {
+            _ = play(automatic: true)
+        } else {
             updateNowPlaying()
             deactivateAudioSessionIfNeeded()
             syncTimers()
-        } else if wasPlaying && !expired {
-            _ = play(automatic: true)
         }
     }
 
-    // MARK: - Spatial Motion & Battery-Aware Timers
+    // MARK: - Spatial Motion & Timer Scheduling
 
     private var hasContinuousSceneMotion: Bool {
         sceneMotionSpeed > 1e-6 && sceneEmitters.contains { $0.motion != .still }
@@ -650,8 +702,7 @@ private final class LifecycleHandles {
         if changed && playing && !offlineRendering {
             // Larger IO buffer when locked cuts audio-thread wakeups nearly in half;
             // smaller buffer in foreground keeps live slider morphing immediate.
-            let session = AVAudioSession.sharedInstance()
-            try? session.setPreferredIOBufferDuration(backgrounded ? 0.0853 : 0.0464)
+            try? AVAudioSession.sharedInstance().setPreferredIOBufferDuration(backgrounded ? 0.0853 : 0.0464)
         }
         #endif
         if !backgrounded && playing {
@@ -661,98 +712,60 @@ private final class LifecycleHandles {
     }
 
     func syncTimers() {
-        let hasTimer = preferences.timer > 0 && remaining >= 0
-        let desiredCountdownMode: Int
-        if !playing || timersDisabledForOffline || !hasTimer {
-            desiredCountdownMode = 0
-        } else {
-            desiredCountdownMode = isBackgrounded ? 2 : 1
-        }
-
-        if desiredCountdownMode != scheduledCountdownMode {
-            lifecycle.countdownTimer?.invalidate()
-            lifecycle.countdownTimer = nil
-            lastScheduledOneShotDelay = nil
-            scheduledCountdownMode = desiredCountdownMode
-            if desiredCountdownMode == 1 {
-                let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.pollPlaybackStatus() }
-                }
-                timer.tolerance = 0.25
-                lifecycle.countdownTimer = timer
-            } else if desiredCountdownMode == 2 {
-                refreshRemainingFromDSP()
-                if isDSPExpired() {
-                    scheduledCountdownMode = 0
-                    pause()
+        let expiredNow = scheduler.sync(
+            playing: playing,
+            timersDisabled: timersDisabledForOffline,
+            hasTimer: preferences.timer > 0 && remaining >= 0,
+            isBackgrounded: isBackgrounded,
+            shouldAnimate: hasContinuousSceneMotion || needsScenePositionEasing,
+            refreshRemaining: { [weak self] in
+                guard let self else { return -1 }
+                self.refreshRemainingFromDSP()
+                return self.remaining
+            },
+            isExpired: { [weak self] in self?.isDSPExpired() ?? false },
+            onPoll: { [weak self] in self?.pollPlaybackStatus() },
+            onOneShotFired: { [weak self] in
+                self?.pollPlaybackStatus()
+                self?.syncTimers()
+            },
+            onMotionTick: { [weak self] elapsed in
+                guard let self, self.playing, !self.timersDisabledForOffline else {
+                    self?.syncTimers()
                     return
                 }
-                // Single one-shot wakeup near sleep-timer expiry instead of polling all night.
-                let fireIn = max(2.0, remaining + 1.0)
-                lastScheduledOneShotDelay = fireIn
-                let timer = Timer.scheduledTimer(withTimeInterval: fireIn, repeats: false) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        self?.scheduledCountdownMode = 0
-                        self?.lastScheduledOneShotDelay = nil
-                        self?.pollPlaybackStatus()
-                        self?.syncTimers()
-                    }
-                }
-                timer.tolerance = 2.0
-                lifecycle.countdownTimer = timer
+                self.advanceMotion(seconds: elapsed)
             }
-        }
-
-        let shouldAnimate = playing && !timersDisabledForOffline && (hasContinuousSceneMotion || needsScenePositionEasing)
-        let desiredMovementInterval: TimeInterval = shouldAnimate ? (isBackgrounded ? (1.0 / 6.0) : (1.0 / 15.0)) : 0
-        if desiredMovementInterval != scheduledMovementInterval {
-            lifecycle.movementTimer?.invalidate()
-            lifecycle.movementTimer = nil
-            scheduledMovementInterval = desiredMovementInterval
-            if desiredMovementInterval > 0 {
-                lastMovementTick = nil
-                let timer = Timer.scheduledTimer(withTimeInterval: desiredMovementInterval, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.tickMotion() }
-                }
-                timer.tolerance = desiredMovementInterval * 0.25
-                lifecycle.movementTimer = timer
-            } else {
-                lastMovementTick = nil
+        )
+        if expiredNow {
+            let wasPlaying = playing
+            playbackState = .expired
+            if wasPlaying {
+                pause()
             }
         }
     }
 
-    private func refreshRemainingFromDSP() {
+    @discardableResult private func refreshRemainingFromDSP() -> Bool {
         guard audioEngine.hasActiveDSP,
-              dspTimerRevision() == timerRevision else { return }
+              dspTimerRevision() == timerRevision else { return false }
         let dspRem = dspRemaining()
         if dspFinished() {
-            timerExpired = true
             remaining = 0
-        } else {
-            remaining = dspRem
+            return true
         }
+        remaining = dspRem
+        return false
     }
 
     func pollPlaybackStatus() {
-        refreshRemainingFromDSP()
-        if playing, isDSPExpired() {
-            timerExpired = true
-            remaining = 0
-            pause()
+        let wasPlaying = playing
+        if refreshRemainingFromDSP() {
+            playbackState = .expired
+            if wasPlaying {
+                pause()
+            }
         }
-    }
-
-    private func tickMotion() {
-        guard playing, !timersDisabledForOffline else {
-            syncTimers()
-            return
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        // Cap motion catch-up after UI stalls while supporting low-power 6 Hz background steps.
-        let elapsed = lastMovementTick.map { min(0.25, max(0, now - $0)) } ?? scheduledMovementInterval
-        lastMovementTick = now
-        advanceMotion(seconds: elapsed)
     }
 
     func advanceMotion(seconds: Double) {
@@ -798,7 +811,7 @@ private final class LifecycleHandles {
         #endif
     }
 
-    // MARK: - Platform Route, Interruption & Remote Controls
+    // MARK: - Platform Route, Interruption & Media Reset
 
     @discardableResult private func refreshOutputRoute(pauseOnDeviceChange: Bool = true) -> Bool {
         #if AUDIO_TESTING
@@ -806,20 +819,14 @@ private final class LifecycleHandles {
         #else
         let route = audioEngine.queryOutputRoute()
         #endif
-        if outputDeviceName != route.name {
-            outputDeviceName = route.name
-        }
-        if isBuiltInSpeaker != route.isBuiltInSpeaker {
-            isBuiltInSpeaker = route.isBuiltInSpeaker
-        }
-        if pauseOnDeviceChange && route.deviceChanged {
-            outputRouteChanged()
-        }
+        if outputDeviceName != route.name { outputDeviceName = route.name }
+        if isBuiltInSpeaker != route.isBuiltInSpeaker { isBuiltInSpeaker = route.isBuiltInSpeaker }
+        if pauseOnDeviceChange && route.deviceChanged { outputRouteChanged() }
         return route.deviceChanged
     }
 
     private func handleSystemVolumeChange(_ newVolume: Float) {
-        guard playing, highVolumeCushionActive else { return }
+        guard case .playing(cushioned: true) = playbackState else { return }
         // Release the soft start once volume drops to a safe level or the user turns it up.
         // Turning volume down while still above threshold keeps the cushion active so loudness never jumps up.
         if newVolume <= highVolumeThreshold || newVolume >= cushionTriggerVolume + 0.015 {
@@ -830,7 +837,7 @@ private final class LifecycleHandles {
     }
 
     private func observe(_ name: Notification.Name, _ action: @escaping @MainActor (AudioModel) -> Void) {
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
+        observers.observers.append(NotificationCenter.default.addObserver(
             forName: name, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { if let self { action(self) } }
@@ -850,13 +857,11 @@ private final class LifecycleHandles {
         observe(UIApplication.willEnterForegroundNotification) { $0.setBackgrounded(false) }
         observe(UIApplication.willResignActiveNotification) { $0.flushPreferences() }
         observe(UIApplication.willTerminateNotification) { $0.flushPreferences() }
-        lifecycle.volumeObserver = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+        observers.volumeObserver = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] _, change in
             guard let newVolume = change.newValue else { return }
-            Task { @MainActor in
-                self?.handleSystemVolumeChange(newVolume)
-            }
+            Task { @MainActor in self?.handleSystemVolumeChange(newVolume) }
         }
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
+        observers.observers.append(NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,
             queue: .main
@@ -866,7 +871,7 @@ private final class LifecycleHandles {
             let options = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             MainActor.assumeIsolated { self?.interruption(type, options: options) }
         })
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
+        observers.observers.append(NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: nil,
             queue: .main
@@ -884,8 +889,6 @@ private final class LifecycleHandles {
             }
         })
         observe(AVAudioSession.spatialPlaybackCapabilitiesChangedNotification) { model in
-            // AVAudioEnvironmentNode (.auto) adapts to spatial/head-tracking updates in place;
-            // avoid tearing down a healthy running engine unless the hardware format changed.
             model.objectWillChange.send()
             model.refreshOutputRoute()
             model.rebuildIfOutputChanged()
@@ -896,7 +899,7 @@ private final class LifecycleHandles {
         observe(NSApplication.willTerminateNotification) { $0.flushPreferences() }
         #endif
 
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
+        observers.observers.append(NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: nil,
             queue: .main
@@ -904,7 +907,6 @@ private final class LifecycleHandles {
             let changedEngine = notification.object as? AVAudioEngine
             MainActor.assumeIsolated {
                 guard let self, changedEngine === self.audioEngine.engine, !self.offlineRendering else { return }
-                // Detect device changes before a configuration rebuild can resume on speakers.
                 self.refreshOutputRoute()
                 guard changedEngine === self.audioEngine.engine else { return }
                 self.rebuildIfNeeded()
@@ -914,12 +916,10 @@ private final class LifecycleHandles {
 
     private func resetMedia() {
         cancelStopTask()
-        artworkTask?.cancel()
-        artworkTask = nil
-        _ = snapshotTimerStateBeforeStop()
-        resumeAfterInterruption = false
-        highVolumeCushionActive = false
-        playing = false
+        nowPlaying.cancelArtwork()
+        let snapshotExpired = snapshotTimerStateBeforeStop()
+        let expired = (playbackState == .expired) || snapshotExpired
+        playbackState = expired ? .expired : .idle
         #if os(iOS)
         audioSessionActive = false
         #endif
@@ -931,24 +931,30 @@ private final class LifecycleHandles {
 
     private func handleInterruption(began: Bool, shouldResume: Bool) {
         if began {
-            refreshRemainingFromDSP()
-            let expired = timerExpired || isDSPExpired()
+            let resumeOnEnd = playing
+            let expiredBefore = (playbackState == .expired) || refreshRemainingFromDSP() || isDSPExpired()
             #if os(iOS)
             audioSessionActive = false
             #endif
-            if expired {
-                timerExpired = true
+            if expiredBefore {
                 remaining = 0
-                resumeAfterInterruption = false
-                pause(immediate: true, clearInterruptionResume: true)
+                playbackState = .expired
+                pause(immediate: true)
             } else {
-                resumeAfterInterruption = playing
-                pause(immediate: true, clearInterruptionResume: false)
+                pause(immediate: true)
+                if playbackState == .expired || refreshRemainingFromDSP() || isDSPExpired() {
+                    remaining = 0
+                    playbackState = .expired
+                } else {
+                    playbackState = .interrupted(resumeOnEnd: resumeOnEnd)
+                }
             }
         } else {
-            let shouldAutoResume = resumeAfterInterruption && !timerExpired && shouldResume
-            resumeAfterInterruption = false
-            if shouldAutoResume { _ = play(automatic: true) }
+            guard case .interrupted(let resumeOnEnd) = playbackState else { return }
+            playbackState = .idle
+            if resumeOnEnd && shouldResume {
+                _ = play(automatic: true)
+            }
         }
     }
 
@@ -965,77 +971,20 @@ private final class LifecycleHandles {
     }
     #endif
 
-    private func configureRemote() {
-        let commands = MPRemoteCommandCenter.shared()
-        let playTarget = commands.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.play() }
-            return .success
-        }
-        let pauseTarget = commands.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in
-                self?.resumeAfterInterruption = false
-                self?.pause()
-            }
-            return .success
-        }
-        let toggleTarget = commands.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.toggle() }
-            return .success
-        }
-        lifecycle.remoteTargets = [
-            (commands.playCommand, playTarget),
-            (commands.pauseCommand, pauseTarget),
-            (commands.togglePlayPauseCommand, toggleTarget)
-        ]
-        commands.nextTrackCommand.isEnabled = false
-        commands.previousTrackCommand.isEnabled = false
-    }
-
     private func updateNowPlaying() {
-        guard nowPlayingClaimed else { return }
         let scene = preferences.scene
         let allowArtwork = playing && !timersDisabledForOffline
-        let cachedArtwork = allowArtwork ? nowPlayingArtworkCache[scene] : nil
-        let hasArtwork = cachedArtwork != nil
-        if let last = lastNowPlaying,
-           last.title == title && last.playing == playing && last.hasArtwork == hasArtwork {
-            return
-        }
-        publishNowPlayingInfo(artwork: cachedArtwork)
-
-        if allowArtwork && cachedArtwork == nil && nowPlayingArtworkProvider != nil {
-            artworkTask?.cancel()
-            artworkTask = Task { @MainActor [weak self] in
-                await Task.yield()
-                guard !Task.isCancelled, let self, self.playing, !self.timersDisabledForOffline,
-                      self.preferences.scene == scene else { return }
-                guard let artwork = self.nowPlayingArtworkProvider?(scene) else { return }
-                self.nowPlayingArtworkCache[scene] = artwork
-                guard !Task.isCancelled, self.playing, !self.timersDisabledForOffline,
-                      self.preferences.scene == scene else { return }
-                self.publishNowPlayingInfo(artwork: artwork)
+        nowPlaying.update(
+            scene: scene,
+            title: title,
+            subtitle: subtitle,
+            playing: playing,
+            allowArtwork: allowArtwork,
+            isCurrent: { [weak self] in
+                guard let self else { return false }
+                return self.playing && !self.timersDisabledForOffline && self.preferences.scene == scene
             }
-        } else {
-            artworkTask?.cancel()
-            artworkTask = nil
-        }
-    }
-
-    private func publishNowPlayingInfo(artwork: MPMediaItemArtwork?) {
-        lastNowPlaying = (title, playing, artwork != nil)
-        var info: [String: Any] = [
-            MPMediaItemPropertyTitle: title,
-            MPMediaItemPropertyArtist: "Still · \(subtitle)",
-            MPNowPlayingInfoPropertyIsLiveStream: true,
-            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0
-        ]
-        if let artwork {
-            info[MPMediaItemPropertyArtwork] = artwork
-        }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        #if os(macOS)
-        MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
-        #endif
+        )
     }
 }
 
@@ -1077,7 +1026,7 @@ extension AudioModel {
     func startOffline(sampleRate: Double) throws {
         tearDown()
         try buildEngine(offlineRate: sampleRate)
-        playing = true
+        playbackState = .playing(cushioned: false)
         send(updateNowPlaying: false)
         try audioEngine.engine?.start()
         spatialRenderingActive = audioEngine.isRunning && audioEngine.isSpatialGraph
@@ -1094,7 +1043,7 @@ extension AudioModel {
     }
 
     func finishOffline() {
-        playing = false
+        playbackState = .idle
         tearDown()
     }
 }

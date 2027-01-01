@@ -34,7 +34,7 @@ void noise_seed(uint64_t s[4], uint64_t seed) {
 // ============================================================================
 // Still v3 12-Emitter Production Scene Engine Bridge
 // ============================================================================
-#include "StillV3Worlds.h"
+#include "SceneEngineHost.h"
 
 struct NoiseSceneEngine {
     still_v3::SceneEngineImpl impl;

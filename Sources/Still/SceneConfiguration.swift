@@ -319,17 +319,51 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum SleepTimerDuration: Int, CaseIterable, Identifiable {
+    case keepPlaying = 0
+    case minutes15 = 15
+    case minutes30 = 30
+    case hour1 = 60
+    case hours2 = 120
+    case hours4 = 240
+    case hours8 = 480
+
+    var id: Self { self }
+    var minutes: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .keepPlaying: return String(localized: "Keep playing")
+        case .minutes15, .minutes30: return String(localized: "\(rawValue) minutes")
+        case .hour1: return String(localized: "1 hour")
+        case .hours2, .hours4, .hours8: return String(localized: "\(rawValue / 60) hours")
+        }
+    }
+
+    var compactLabel: String {
+        switch self {
+        case .keepPlaying: return String(localized: "No timer")
+        case .minutes15, .minutes30: return String(localized: "\(rawValue) min")
+        case .hour1, .hours2, .hours4, .hours8: return String(localized: "\(rawValue / 60) hr")
+        }
+    }
+
+    // Never snaps positive durations to 0 ("Keep playing") and never overflows on extreme Int values.
+    static func nearest(for minutes: Int) -> SleepTimerDuration {
+        guard minutes > 0 else { return .keepPlaying }
+        let clamped = min(480, max(1, minutes))
+        return allCases.filter { $0.rawValue > 0 }
+            .min { abs($0.rawValue - clamped) < abs($1.rawValue - clamped) } ?? .minutes15
+    }
+}
+
 struct ScenePreferences: Codable, Equatable {
     static let key = "still.scenes.v2"
     static let legacySceneKey = "still.scenes.v1"
-    static let timers = [0, 15, 30, 60, 120, 240, 480]
+    static let timers = SleepTimerDuration.allCases.map(\.rawValue)
 
-    // Never snaps positive durations to 0 ("Keep playing") and never overflows on extreme Int values.
     static func nearestTimer(for minutes: Int) -> Int {
-        guard minutes > 0 else { return 0 }
-        let clamped = min(480, max(1, minutes))
-        let positiveTimers = timers.filter { $0 > 0 }
-        return positiveTimers.min { abs($0 - clamped) < abs($1 - clamped) } ?? 15
+        SleepTimerDuration.nearest(for: minutes).rawValue
     }
 
     var scene: SoundScene = .veil

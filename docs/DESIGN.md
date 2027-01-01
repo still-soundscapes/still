@@ -1,7 +1,7 @@
 # Still — design and implementation status (Historical Prototype)
 
 > [!NOTE] Historical Prototype Archive
-> This document records the retired v1/v2 Fire/Beach/Fan prototype (including its 17-recording trial). It is superseded by [Architecture-and-3D-Audio.md](Architecture-and-3D-Audio.md), [LICENSE-EXCEPTIONS.md](../LICENSE-EXCEPTIONS.md), and the clean-room C++17 v3 engine in `Sources/NoiseDSP/StillV3Worlds.h`, which ships eight procedural soundscapes with **zero bundled recordings**.
+> This document records the retired v1/v2 Fire/Beach/Fan prototype (including its 17-recording trial). It is superseded by [Architecture-and-3D-Audio.md](Architecture-and-3D-Audio.md), [LICENSE-EXCEPTIONS.md](../LICENSE-EXCEPTIONS.md), and the clean-room C++17 v3 engine in `Sources/NoiseDSP/` (`DSPPrimitives.h`, `SceneEngineHost.h`, and `Worlds/*.h`), which ships eight procedural soundscapes with **zero bundled recordings**.
 
 ## Product baseline
 

@@ -157,22 +157,24 @@ import Vision
         var checked = 0
 
         for scene in SoundScene.allCases {
-            let liftTitle = scene != .veil && scene != .cabin
             for scheme in [ColorScheme.light, .dark] {
                 for contrast in [ColorSchemeContrast.standard, .increased] {
                     let palette = scene.palette(for: scheme, contrast: contrast)
                     let titleLum = colorLuminance(palette.heroInk, scheme: scheme)
                     let subLum = colorLuminance(palette.heroSubtleInk, scheme: scheme)
 
-                    // Render transparent masks locating the exact title and subtitle pixels.
-                    func renderMask(_ textView: some View) -> [UInt8] {
-                        let view = ZStack {
-                            textView
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 24)
-                                .padding(.vertical, 12)
-                                .padding(.bottom, liftTitle ? 18 : 0)
-                        }
+                    // Render transparent masks using the shared production title layout.
+                    func renderMask(titleOpacity: Double, subtitleOpacity: Double) -> [UInt8] {
+                        let view = SceneHeroTitleStack(
+                            scene: scene,
+                            palette: palette,
+                            contrast: contrast,
+                            showScrim: false,
+                            titleColor: .white,
+                            subtitleColor: .white,
+                            titleOpacity: titleOpacity,
+                            subtitleOpacity: subtitleOpacity
+                        )
                         .frame(width: size.width, height: size.height)
                         .environment(\.colorScheme, scheme)
                         let r = ImageRenderer(content: view)
@@ -180,18 +182,8 @@ import Vision
                         return rgbaBytes(of: r.cgImage!)
                     }
 
-                    let titleMask = renderMask(
-                        VStack(spacing: 4) {
-                            Text(scene.name).font(.system(.largeTitle, design: .serif).weight(.medium)).tracking(-0.4).foregroundStyle(.white)
-                            Text(scene.detail).font(.subheadline).opacity(0)
-                        }
-                    )
-                    let subMask = renderMask(
-                        VStack(spacing: 4) {
-                            Text(scene.name).font(.system(.largeTitle, design: .serif).weight(.medium)).tracking(-0.4).opacity(0)
-                            Text(scene.detail).font(.subheadline).foregroundStyle(.white)
-                        }
-                    )
+                    let titleMask = renderMask(titleOpacity: 1, subtitleOpacity: 0)
+                    let subMask = renderMask(titleOpacity: 0, subtitleOpacity: 1)
 
                     // Collect exact masked glyph pixels (alpha > 64) for title and subtitle.
                     func collectGlyphIndices(_ mask: [UInt8]) -> [Int] {
@@ -204,20 +196,17 @@ import Vision
 
                     for (presetName, controls) in presets {
                         for phase in phases {
-                            let bgView = ZStack {
-                                SceneHeroArtwork(scene: scene, controls: controls, playing: false, previewPhase: phase)
-                                VStack(spacing: 4) {
-                                    Text(scene.name).font(.system(.largeTitle, design: .serif).weight(.medium)).tracking(-0.4).opacity(0)
-                                    Text(scene.detail).font(.subheadline).opacity(0)
-                                }
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 24)
-                                .padding(.vertical, 12)
-                                .background { HeroScrim(color: palette.heroTop, contrast: contrast) }
-                                .padding(.bottom, liftTitle ? 18 : 0)
-                            }
+                            let bgView = SceneHeroBanner(
+                                scene: scene,
+                                controls: controls,
+                                playing: false,
+                                palette: palette,
+                                contrast: contrast,
+                                minHeight: size.height,
+                                previewPhase: phase,
+                                hideText: true
+                            )
                             .frame(width: size.width, height: size.height)
-                            .clipped()
                             .environment(\.colorScheme, scheme)
 
                             let renderer = ImageRenderer(content: bgView)

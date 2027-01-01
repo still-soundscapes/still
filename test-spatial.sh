@@ -7,6 +7,8 @@ mkdir -p .test-build
 clang++ -std=c++17 -O3 -pthread -I Sources/NoiseDSP/include -c Sources/NoiseDSP/NoiseDSP.cpp -o .test-build/NoiseDSP.o
 still_sources=(
  Sources/Still/SceneConfiguration.swift
+ Sources/Still/PlaybackScheduler.swift
+ Sources/Still/NowPlayingCoordinator.swift
  Sources/Still/SpatialAudioEngine.swift
  Sources/Still/AudioModel.swift
 )

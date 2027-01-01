@@ -287,7 +287,7 @@ static void v3SceneTests() {
                     }
                 }
                 double db = 10.0 * std::log10(std::max(weighted, 1e-20));
-                // Compensate for StillV3Worlds.h's fixed-per-sample-variance white-noise PSD scaling
+                // Compensate for the v3 worlds' fixed-per-sample-variance white-noise PSD scaling
                 // (-3.01 dB per sample-rate doubling) when checking cross-rate consistency.
                 double normDB = db + 10.0 * std::log10(sr / 48000.0);
                 perWorldRates[s].push_back(normDB);

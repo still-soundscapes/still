@@ -49,17 +49,19 @@ enum SleepTimerAppEnum: String, AppEnum {
         .hours8: DisplayRepresentation(title: "8 hours")
     ]
 
-    var minutes: Int {
+    var duration: SleepTimerDuration {
         switch self {
-        case .keepPlaying: 0
-        case .minutes15: 15
-        case .minutes30: 30
-        case .hour1: 60
-        case .hours2: 120
-        case .hours4: 240
-        case .hours8: 480
+        case .keepPlaying: .keepPlaying
+        case .minutes15: .minutes15
+        case .minutes30: .minutes30
+        case .hour1: .hour1
+        case .hours2: .hours2
+        case .hours4: .hours4
+        case .hours8: .hours8
         }
     }
+
+    var minutes: Int { duration.minutes }
 }
 
 struct PlaySoundscapeIntent: AudioPlaybackIntent {

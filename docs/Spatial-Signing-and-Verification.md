@@ -31,7 +31,7 @@ bash build.sh
     set -eu
     mkdir -p .test-build
     clang++ -std=c++17 -O3 -pthread -I Sources/NoiseDSP/include -c Sources/NoiseDSP/NoiseDSP.cpp -o .test-build/NoiseDSP.o
-    sources=(Sources/Still/SceneConfiguration.swift Sources/Still/SpatialAudioEngine.swift Sources/Still/AudioModel.swift)
+    sources=(Sources/Still/SceneConfiguration.swift Sources/Still/PlaybackScheduler.swift Sources/Still/NowPlayingCoordinator.swift Sources/Still/SpatialAudioEngine.swift Sources/Still/AudioModel.swift)
     for suite in ProductBaseline FireLoudness SpatialConfiguration; do
       swiftc -D AUDIO_TESTING -parse-as-library -I Sources/NoiseDSP/include \
         "${sources[@]}" "Tests/$suite.swift" .test-build/NoiseDSP.o -lc++ -o ".test-build/$suite"
