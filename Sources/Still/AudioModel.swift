@@ -68,6 +68,7 @@ private final class LifecycleHandles {
     var testOfflineSampleRate: Double?
     var enableLifecycleInOfflineMode = false
     var backgroundStateProvider: (() -> Bool)?
+    var testRouteQueryOverride: (() -> (name: String, deviceChanged: Bool, isBuiltInSpeaker: Bool))?
     var hasCountdownTimer: Bool { lifecycle.countdownTimer != nil }
     var countdownTimerMode: Int { scheduledCountdownMode }
     var countdownOneShotDelay: TimeInterval? { lastScheduledOneShotDelay }
@@ -75,6 +76,18 @@ private final class LifecycleHandles {
     var hasClaimedNowPlaying: Bool { nowPlayingClaimed }
     var pendingPreferencesPersist: Bool { preferencesDirty }
     func triggerResetMediaForTesting() { resetMedia() }
+    func handleInterruptionForTesting(began: Bool, shouldResume: Bool = false) {
+        handleInterruption(began: began, shouldResume: shouldResume)
+    }
+    func setHighVolumeCushionForTesting(_ active: Bool) {
+        highVolumeCushionActive = active
+    }
+    func setCushionTriggerVolumeForTesting(_ volume: Float) {
+        cushionTriggerVolume = volume
+    }
+    func handleSystemVolumeChangeForTesting(_ volume: Float) {
+        handleSystemVolumeChange(volume)
+    }
     #endif
 
     @Published var preferences: ScenePreferences {
@@ -174,6 +187,8 @@ private final class LifecycleHandles {
     private var directionMotionAmount = 1.0
     private var stopTask: Task<Void, Never>?
     private var sendRetryTask: Task<Void, Never>?
+    private var sendRetryCount = 0
+    private let maxSendRetries = 10
     private var hasPendingSend = false
     private var timerRevision: UInt32 = 1
     private var timerStartRemaining = -1.0
@@ -184,10 +199,10 @@ private final class LifecycleHandles {
     private var isBackgrounded = false
     private var scheduledMovementInterval: TimeInterval = 0
     private var scheduledCountdownMode: Int = 0 // 0 = off, 1 = foreground 1Hz, 2 = background one-shot
-    #if os(iOS)
-    private var audioSessionActive = false
     private let highVolumeThreshold: Float = 0.65
     private var cushionTriggerVolume: Float = 0
+    #if os(iOS)
+    private var audioSessionActive = false
     #endif
 
     init() {
@@ -247,12 +262,30 @@ private final class LifecycleHandles {
         return false
     }
 
+    private func resetTimerCountdown() {
+        timerExpired = false
+        timerStartRemaining = -1
+        timerRevision &+= 1
+        remaining = preferences.timer == 0 ? -1 : Double(preferences.timer * 60)
+        lifecycle.countdownTimer?.invalidate()
+        lifecycle.countdownTimer = nil
+        lastScheduledOneShotDelay = nil
+        scheduledCountdownMode = 0
+    }
+
     func setTimer(_ minutes: Int) {
-        preferences.timer = ScenePreferences.timers.contains(minutes) ? minutes : 0
+        let clamped = ScenePreferences.nearestTimer(for: minutes)
+        let unchanged = preferences.timer == clamped
+        preferences.timer = clamped
+        if unchanged {
+            resetTimerCountdown()
+            send(updateNowPlaying: false)
+            syncTimers()
+        }
     }
 
     func releaseVolumeCushion() {
-        guard highVolumeCushionActive else { return }
+        guard playing, highVolumeCushionActive else { return }
         highVolumeCushionActive = false
         send()
     }
@@ -326,14 +359,7 @@ private final class LifecycleHandles {
 
     private func applyPreferences() {
         if settings.timer != preferences.timer {
-            timerExpired = false
-            timerStartRemaining = -1
-            timerRevision &+= 1
-            remaining = preferences.timer == 0 ? -1 : Double(preferences.timer * 60)
-            lifecycle.countdownTimer?.invalidate()
-            lifecycle.countdownTimer = nil
-            lastScheduledOneShotDelay = nil
-            scheduledCountdownMode = 0
+            resetTimerCountdown()
         }
         var scene = ListeningSettings()
         scene.spatialEnabled = true
@@ -355,7 +381,7 @@ private final class LifecycleHandles {
 
         settings = scene
         audioEngine.updateHeadTracking(enabled: preferences.headTracking)
-        if audioEngine.engine != nil && productPlayback && sceneEmitters.count > audioEngine.spatialDSPs.count && !offlineRendering {
+        if audioEngine.engine != nil && productPlayback && sceneEmitters.count > audioEngine.spatialNodes.count && !offlineRendering {
             rebuildIfNeeded()
         }
         syncTimers()
@@ -367,15 +393,20 @@ private final class LifecycleHandles {
     }
 
     func send(updateNowPlaying shouldUpdateNowPlaying: Bool = true) {
+        sendRetryCount = 0
+        sendInternal(updateNowPlaying: shouldUpdateNowPlaying)
+    }
+
+    private func sendInternal(updateNowPlaying shouldUpdateNowPlaying: Bool) {
         sendRetryTask?.cancel()
         sendRetryTask = nil
-        guard let dsp = audioEngine.primaryDSP else {
+        guard audioEngine.hasActiveDSP else {
             hasPendingSend = false
             return
         }
         var p = NoiseParameters()
-        let effectiveVolume = highVolumeCushionActive ? settings.volume * 0.40 : settings.volume
-        p.volume = Float(effectiveVolume)
+        let rawVolume = highVolumeCushionActive ? settings.volume * 0.40 : settings.volume
+        p.volume = Float(rawVolume.isFinite ? min(1, max(0, rawVolume)) : 0)
         p.color = Float(settings.color)
         p.highpass = Float(settings.highpass)
         p.lowpass = Float(settings.lowpass)
@@ -385,13 +416,13 @@ private final class LifecycleHandles {
         p.motion = settings.motion ? 1 : 0
         p.texture = Int32(settings.texture)
         p.playing = playing ? 1 : 0
-        p.timerSeconds = Double(settings.timer * 60)
+        let rawTimerSeconds = Double(settings.timer * 60)
+        p.timerSeconds = rawTimerSeconds.isFinite ? min(28800, max(0, rawTimerSeconds)) : 0
         p.timerRevision = timerRevision
-        p.timerStartRemaining = timerStartRemaining
+        p.timerStartRemaining = timerStartRemaining.isFinite ? min(28800, max(-1, timerStartRemaining)) : -1
 
         var submitted = true
-        let spatialDSPs = audioEngine.spatialDSPs
-        if !spatialDSPs.isEmpty {
+        if audioEngine.isSpatialGraph {
             if useSceneEngine, let sEngine = audioEngine.sceneEngine {
                 audioEngine.setUseCustomLayerMode(false)
                 audioEngine.applySceneReverb(
@@ -413,6 +444,7 @@ private final class LifecycleHandles {
             } else {
                 audioEngine.setUseCustomLayerMode(true)
                 audioEngine.updateRoomAmbience(enabled: settings.roomAmbience == true)
+                let spatialDSPs = audioEngine.spatialDSPs
                 let scenePower = spatialDSPs.indices.reduce(0.0) { sum, i in
                     let source = spatialConfiguration(i)
                     return sum + (source.enabled ? source.level * source.level : 0)
@@ -466,16 +498,17 @@ private final class LifecycleHandles {
                 submitted = (noise_submit(checkDSP, reference) != 0) && submitted
             }
             updatePositions()
-        } else {
+        } else if let dsp = audioEngine.primaryDSP {
             submitted = noise_submit(dsp, p) != 0
         }
 
         hasPendingSend = !submitted
-        if !submitted && audioEngine.isRunning {
+        if !submitted && audioEngine.isRunning && sendRetryCount < maxSendRetries {
+            sendRetryCount += 1
             sendRetryTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 50_000_000)
                 guard !Task.isCancelled, let self, self.audioEngine.isRunning else { return }
-                self.send()
+                self.sendInternal(updateNowPlaying: true)
             }
         }
         if shouldUpdateNowPlaying {
@@ -486,7 +519,11 @@ private final class LifecycleHandles {
     // MARK: - Playback Lifecycle
 
     func toggle() {
-        playing ? pause() : play()
+        if playing {
+            pause()
+        } else {
+            play()
+        }
     }
 
     private func syncBackgroundState() {
@@ -509,12 +546,39 @@ private final class LifecycleHandles {
         #endif
     }
 
-    func play() {
+    @discardableResult func play() -> Bool {
+        play(automatic: false)
+    }
+
+    private func abortAutomaticPlaybackForRouteLoss() {
+        resumeAfterInterruption = false
+        playing = false
+        spatialRenderingActive = false
+        highVolumeCushionActive = false
+        directionCheck = nil
+        if !rebuilding && audioEngine.engine != nil {
+            outputRouteChanged()
+        } else {
+            sendRetryTask?.cancel()
+            sendRetryTask = nil
+            audioEngine.engine?.pause()
+            audioEngine.markScenePaused()
+            deactivateAudioSessionIfNeeded()
+            updateNowPlaying()
+            syncTimers()
+        }
+    }
+
+    @discardableResult private func play(automatic: Bool) -> Bool {
         stopTask?.cancel()
         stopTask = nil
         syncBackgroundState()
         flushPreferences()
-        refreshOutputRoute()
+        let lostRouteBeforeActivate = refreshOutputRoute(pauseOnDeviceChange: false)
+        if automatic && lostRouteBeforeActivate {
+            abortAutomaticPlaybackForRouteLoss()
+            return false
+        }
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
@@ -523,7 +587,11 @@ private final class LifecycleHandles {
             try session.setActive(true)
             audioSessionActive = true
             bufferDuration = session.ioBufferDuration
-            refreshOutputRoute()
+            let lostRouteAfterActivate = refreshOutputRoute(pauseOnDeviceChange: false)
+            if automatic && lostRouteAfterActivate {
+                abortAutomaticPlaybackForRouteLoss()
+                return false
+            }
             let currentVolume = session.outputVolume
             if !isBuiltInSpeaker && currentVolume > highVolumeThreshold {
                 cushionTriggerVolume = currentVolume
@@ -551,31 +619,37 @@ private final class LifecycleHandles {
             if hasPendingSend {
                 send(updateNowPlaying: false)
             }
-            spatialRenderingActive = audioEngine.isRunning && !audioEngine.spatialDSPs.isEmpty
+            spatialRenderingActive = audioEngine.isRunning && audioEngine.isSpatialGraph
             activeError = nil
             nowPlayingClaimed = true
             updateNowPlaying()
             syncTimers()
+            return true
         } catch {
             sendRetryTask?.cancel()
             sendRetryTask = nil
             spatialRenderingActive = false
+            highVolumeCushionActive = false
             playing = false
             send(updateNowPlaying: false)
             deactivateAudioSessionIfNeeded()
             updateNowPlaying()
             syncTimers()
             activeError = .startFailed
+            return false
         }
     }
 
-    func pause(immediate: Bool = false) {
+    func pause(immediate: Bool = false, clearInterruptionResume: Bool = true) {
+        if clearInterruptionResume {
+            resumeAfterInterruption = false
+        }
         refreshRemainingFromDSP()
         flushPreferences()
         spatialRenderingActive = false
         directionCheck = nil
-        highVolumeCushionActive = false
         playing = false
+        // Preserve highVolumeCushionActive through the fade-out so pausing never jumps louder.
         send(updateNowPlaying: false)
         stopTask?.cancel()
         stopTask = nil
@@ -585,6 +659,8 @@ private final class LifecycleHandles {
             sendRetryTask?.cancel()
             sendRetryTask = nil
             audioEngine.engine?.pause()
+            audioEngine.markScenePaused()
+            highVolumeCushionActive = false
             return
         }
         stopTask = Task { @MainActor [weak self] in
@@ -593,6 +669,8 @@ private final class LifecycleHandles {
             self.sendRetryTask?.cancel()
             self.sendRetryTask = nil
             self.audioEngine.engine?.pause()
+            self.audioEngine.markScenePaused()
+            self.highVolumeCushionActive = false
             self.deactivateAudioSessionIfNeeded()
         }
     }
@@ -645,15 +723,11 @@ private final class LifecycleHandles {
         deactivateAudioSessionIfNeeded()
     }
 
-    func rebuildIfNeeded() {
-        guard !rebuilding, audioEngine.engine != nil else { return }
-        rebuilding = true
-        defer { rebuilding = false }
-        let wasPlaying = playing
+    private func snapshotTimerStateBeforeStop() -> Bool {
         var expired = false
         // Stop first: revision and remaining must describe the same completed render block.
         audioEngine.engine?.stop()
-        if (audioEngine.primaryDSP != nil || audioEngine.sceneEngine != nil), dspTimerRevision() == timerRevision {
+        if audioEngine.hasActiveDSP, dspTimerRevision() == timerRevision {
             let dspRem = dspRemaining()
             if dspFinished() || (settings.timer > 0 && dspRem <= 0) {
                 expired = true
@@ -667,6 +741,15 @@ private final class LifecycleHandles {
                 }
             }
         }
+        return expired
+    }
+
+    func rebuildIfNeeded() {
+        guard !rebuilding, audioEngine.engine != nil else { return }
+        rebuilding = true
+        defer { rebuilding = false }
+        let wasPlaying = playing
+        let expired = snapshotTimerStateBeforeStop()
         if expired && wasPlaying {
             stopTask?.cancel()
             stopTask = nil
@@ -682,7 +765,7 @@ private final class LifecycleHandles {
             deactivateAudioSessionIfNeeded()
             syncTimers()
         } else if wasPlaying && !expired {
-            play()
+            _ = play(automatic: true)
         }
     }
 
@@ -756,7 +839,7 @@ private final class LifecycleHandles {
                 lifecycle.countdownTimer = timer
             } else if desiredCountdownMode == 2 {
                 refreshRemainingFromDSP()
-                if (audioEngine.primaryDSP != nil || audioEngine.sceneEngine != nil),
+                if audioEngine.hasActiveDSP,
                    dspTimerRevision() == timerRevision,
                    dspFinished() {
                     scheduledCountdownMode = 0
@@ -800,7 +883,7 @@ private final class LifecycleHandles {
     }
 
     private func refreshRemainingFromDSP() {
-        guard (audioEngine.primaryDSP != nil || audioEngine.sceneEngine != nil),
+        guard audioEngine.hasActiveDSP,
               dspTimerRevision() == timerRevision else { return }
         let dspRem = dspRemaining()
         if dspFinished() {
@@ -813,7 +896,7 @@ private final class LifecycleHandles {
 
     func pollPlaybackStatus() {
         refreshRemainingFromDSP()
-        if playing, (audioEngine.primaryDSP != nil || audioEngine.sceneEngine != nil),
+        if playing, audioEngine.hasActiveDSP,
            dspTimerRevision() == timerRevision,
            dspFinished() {
             timerExpired = true
@@ -926,16 +1009,32 @@ private final class LifecycleHandles {
 
     // MARK: - Platform Route, Interruption & Remote Controls
 
-    private func refreshOutputRoute() {
+    @discardableResult private func refreshOutputRoute(pauseOnDeviceChange: Bool = true) -> Bool {
+        #if AUDIO_TESTING
+        let route = testRouteQueryOverride?() ?? audioEngine.queryOutputRoute()
+        #else
         let route = audioEngine.queryOutputRoute()
+        #endif
         if outputDeviceName != route.name {
             outputDeviceName = route.name
         }
         if isBuiltInSpeaker != route.isBuiltInSpeaker {
             isBuiltInSpeaker = route.isBuiltInSpeaker
         }
-        if route.deviceChanged {
+        if pauseOnDeviceChange && route.deviceChanged {
             outputRouteChanged()
+        }
+        return route.deviceChanged
+    }
+
+    private func handleSystemVolumeChange(_ newVolume: Float) {
+        guard playing, highVolumeCushionActive else { return }
+        // Release the soft start once volume drops to a safe level or the user turns it up.
+        // Turning volume down while still above threshold keeps the cushion active so loudness never jumps up.
+        if newVolume <= highVolumeThreshold || newVolume >= cushionTriggerVolume + 0.015 {
+            releaseVolumeCushion()
+        } else if newVolume < cushionTriggerVolume - 0.005 {
+            cushionTriggerVolume = newVolume
         }
     }
 
@@ -972,11 +1071,7 @@ private final class LifecycleHandles {
         lifecycle.volumeObserver = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] _, change in
             guard let newVolume = change.newValue else { return }
             Task { @MainActor in
-                guard let self, self.highVolumeCushionActive else { return }
-                // Release the soft start as soon as the listener adjusts their physical volume buttons.
-                if newVolume <= self.highVolumeThreshold || abs(newVolume - self.cushionTriggerVolume) >= 0.015 {
-                    self.releaseVolumeCushion()
-                }
+                self?.handleSystemVolumeChange(newVolume)
             }
         }
         lifecycle.observers.append(NotificationCenter.default.addObserver(
@@ -1019,6 +1114,7 @@ private final class LifecycleHandles {
                 // AVAudioEnvironmentNode (.auto) adapts to spatial/head-tracking updates in place;
                 // avoid tearing down a healthy running engine unless the hardware format changed.
                 self.objectWillChange.send()
+                self.refreshOutputRoute()
                 let stoppedWhilePlaying = self.playing && !self.audioEngine.isRunning
                 if self.audioEngine.iosHardwareFormatChanged() || stoppedWhilePlaying {
                     self.rebuildIfNeeded()
@@ -1079,6 +1175,7 @@ private final class LifecycleHandles {
         stopTask = nil
         artworkTask?.cancel()
         artworkTask = nil
+        _ = snapshotTimerStateBeforeStop()
         resumeAfterInterruption = false
         highVolumeCushionActive = false
         directionCheck = nil
@@ -1087,21 +1184,43 @@ private final class LifecycleHandles {
         audioSessionActive = false
         #endif
         tearDown()
+        timerRevision &+= 1
         updateNowPlaying()
         activeError = .mediaReset
+    }
+
+    private func handleInterruption(began: Bool, shouldResume: Bool) {
+        if began {
+            refreshRemainingFromDSP()
+            let expired = timerExpired || (audioEngine.hasActiveDSP && dspTimerRevision() == timerRevision && dspFinished())
+            #if os(iOS)
+            audioSessionActive = false
+            #endif
+            if expired {
+                timerExpired = true
+                remaining = 0
+                resumeAfterInterruption = false
+                pause(immediate: true, clearInterruptionResume: true)
+            } else {
+                resumeAfterInterruption = playing
+                pause(immediate: true, clearInterruptionResume: false)
+            }
+        } else {
+            let shouldAutoResume = resumeAfterInterruption && !timerExpired && shouldResume
+            resumeAfterInterruption = false
+            if shouldAutoResume { _ = play(automatic: true) }
+        }
     }
 
     #if os(iOS)
     private func interruption(_ type: AVAudioSession.InterruptionType?, options: UInt) {
         if type == .began {
-            resumeAfterInterruption = playing
-            audioSessionActive = false
-            pause(immediate: true)
+            handleInterruption(began: true, shouldResume: false)
         } else if type == .ended {
-            let shouldResume = resumeAfterInterruption &&
-                AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
-            resumeAfterInterruption = false
-            if shouldResume { play() }
+            handleInterruption(
+                began: false,
+                shouldResume: AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+            )
         }
     }
     #endif

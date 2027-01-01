@@ -12,7 +12,6 @@ private final class EngineResources: @unchecked Sendable {
     var stereoSource: AVAudioSourceNode?
     var primaryDSP: OpaquePointer?
     var sceneEngine: OpaquePointer?
-    var useCustomLayersPtr: UnsafeMutablePointer<Int32>?
     var spatialDSPs: [OpaquePointer] = []
     var spatialNodes: [AVAudioSourceNode] = []
     var environment: AVAudioEnvironmentNode?
@@ -46,10 +45,6 @@ private final class EngineResources: @unchecked Sendable {
         primaryDSP = nil
         if let sceneEngine { noise_scene_destroy(sceneEngine) }
         sceneEngine = nil
-        if let useCustomLayersPtr {
-            useCustomLayersPtr.deallocate()
-        }
-        useCustomLayersPtr = nil
         if let checkDSP { noise_destroy(checkDSP) }
         checkDSP = nil
         checkNode = nil
@@ -90,10 +85,31 @@ private final class EngineResources: @unchecked Sendable {
     var checkDSP: OpaquePointer? { resources.checkDSP }
     var checkNode: AVAudioSourceNode? { resources.checkNode }
     var isRunning: Bool { resources.engine?.isRunning == true }
+    var hasActiveDSP: Bool { resources.sceneEngine != nil || resources.primaryDSP != nil }
+    var isSpatialGraph: Bool { !resources.spatialNodes.isEmpty }
     private(set) var sampleRate = 0.0
 
     func setUseCustomLayerMode(_ custom: Bool) {
-        resources.useCustomLayersPtr?.pointee = custom ? 1 : 0
+        if let sceneEngine = resources.sceneEngine {
+            noise_scene_set_bypass(sceneEngine, custom ? 1 : 0)
+        }
+    }
+
+    func markScenePaused() {
+        if let sceneEngine = resources.sceneEngine {
+            noise_scene_mark_paused(sceneEngine)
+        }
+    }
+
+    struct OutputRouteDescriptor: Equatable {
+        let portSignature: Set<String>
+        let hasNonSpeakerOutput: Bool
+    }
+
+    static func didLosePrivateRoute(previous: OutputRouteDescriptor?, current: OutputRouteDescriptor) -> Bool {
+        guard let previous, previous.hasNonSpeakerOutput else { return false }
+        if !current.hasNonSpeakerOutput { return true }
+        return previous.portSignature.isDisjoint(with: current.portSignature)
     }
 
     #if os(macOS)
@@ -101,6 +117,7 @@ private final class EngineResources: @unchecked Sendable {
     private var outputDeviceSeeded = false
     #else
     private var builtIOSRouteSignature: String?
+    private var lastIOSRoute: OutputRouteDescriptor?
     #endif
 
     deinit {
@@ -204,8 +221,7 @@ private final class EngineResources: @unchecked Sendable {
     nonisolated private static func productMonoSource(
         sceneEngine: OpaquePointer,
         channelIndex: Int32,
-        fallbackPointer: OpaquePointer,
-        useCustomFlag: UnsafeMutablePointer<Int32>,
+        fallbackPointer: OpaquePointer?,
         format: AVAudioFormat
     ) -> AVAudioSourceNode {
         AVAudioSourceNode(format: format) { isSilence, timestamp, frameCount, buffers in
@@ -231,12 +247,25 @@ private final class EngineResources: @unchecked Sendable {
                 Self.zeroBuffers(list)
             }
             let out = data.assumingMemoryBound(to: Float.self)
-            if useCustomFlag.pointee != 0 {
+            let sampleTime: Int64
+            if (timestamp.pointee.mFlags.rawValue & AudioTimeStampFlags.sampleTimeValid.rawValue) != 0,
+               timestamp.pointee.mSampleTime.isFinite,
+               timestamp.pointee.mSampleTime >= Double(Int64.min / 2),
+               timestamp.pointee.mSampleTime <= Double(Int64.max / 2) {
+                sampleTime = Int64(timestamp.pointee.mSampleTime.rounded())
+            } else {
+                sampleTime = 0
+            }
+            #if AUDIO_TESTING
+            if let fallbackPointer, noise_scene_get_bypass(sceneEngine) != 0 {
                 noise_render(fallbackPointer, out, nil, frames)
             } else {
-                let sampleTime = Int64(timestamp.pointee.mSampleTime.rounded())
                 noise_scene_render_channel(sceneEngine, channelIndex, sampleTime, out, frames)
             }
+            #else
+            _ = fallbackPointer
+            noise_scene_render_channel(sceneEngine, channelIndex, sampleTime, out, frames)
+            #endif
             return noErr
         }
     }
@@ -308,9 +337,6 @@ private final class EngineResources: @unchecked Sendable {
         if offlineRate != nil {
             try newEngine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 1024)
         }
-        guard let ptr = noise_create(sr, seed) else {
-            throw NSError(domain: "Still.Audio", code: 2)
-        }
 
         #if os(iOS)
         if offlineRate == nil {
@@ -320,19 +346,39 @@ private final class EngineResources: @unchecked Sendable {
         if spatial {
             let count = max(1, emitterCount)
             resources.engine = newEngine
-            resources.primaryDSP = ptr
             sampleRate = sr
 
-            for i in 0..<count {
-                guard let pointer = i == 0 ? ptr : noise_create(sr, seed &+ UInt64(i) &* 7919) else {
+            if product {
+                guard let sEngine = noise_scene_create(sr, seed) else {
                     tearDown()
-                    throw NSError(
-                        domain: "Still.Audio",
-                        code: 2,
-                        userInfo: [NSLocalizedDescriptionKey: "Could not create spatial sources."]
-                    )
+                    throw NSError(domain: "Still.Audio", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create v3 spatial scene engine."])
                 }
-                resources.spatialDSPs.append(pointer)
+                resources.sceneEngine = sEngine
+            }
+
+            let allocateLegacyDSPs: Bool
+            #if AUDIO_TESTING
+            allocateLegacyDSPs = true
+            #else
+            allocateLegacyDSPs = !product
+            #endif
+            if allocateLegacyDSPs {
+                guard let ptr = noise_create(sr, seed) else {
+                    tearDown()
+                    throw NSError(domain: "Still.Audio", code: 2)
+                }
+                resources.primaryDSP = ptr
+                for i in 0..<count {
+                    guard let pointer = i == 0 ? ptr : noise_create(sr, seed &+ UInt64(i) &* 7919) else {
+                        tearDown()
+                        throw NSError(
+                            domain: "Still.Audio",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "Could not create spatial sources."]
+                        )
+                    }
+                    resources.spatialDSPs.append(pointer)
+                }
             }
 
             let space = AVAudioEnvironmentNode()
@@ -375,54 +421,43 @@ private final class EngineResources: @unchecked Sendable {
             }
 
             let mono = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1)!
-            if product {
-                guard let sEngine = noise_scene_create(sr, seed) else {
-                    tearDown()
-                    throw NSError(domain: "Still.Audio", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create v3 spatial scene engine."])
+            for idx in 0..<count {
+                let emitter: AVAudioSourceNode
+                if product, let sEngine = resources.sceneEngine {
+                    let fallback = idx < resources.spatialDSPs.count ? resources.spatialDSPs[idx] : nil
+                    emitter = Self.productMonoSource(
+                        sceneEngine: sEngine,
+                        channelIndex: Int32(idx),
+                        fallbackPointer: fallback,
+                        format: mono
+                    )
+                } else {
+                    emitter = Self.monoSource(pointer: resources.spatialDSPs[idx], format: mono)
                 }
-                resources.sceneEngine = sEngine
-                let flag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
-                flag.initialize(to: 0)
-                resources.useCustomLayersPtr = flag
+                newEngine.attach(emitter)
+                newEngine.connect(emitter, to: space, fromBus: 0, toBus: space.nextAvailableInputBus, format: mono)
+                Self.configureSpatialEmitter(emitter)
+                resources.spatialNodes.append(emitter)
             }
-
-            var pointers = resources.spatialDSPs
             if includeDiagnosticReference {
                 guard let reference = noise_create(sr, seed) else {
                     tearDown()
                     throw NSError(domain: "Still.Audio", code: 2)
                 }
                 resources.checkDSP = reference
-                pointers.append(reference)
-            }
-
-            for (idx, pointer) in pointers.enumerated() {
-                let isCheck = (pointer == resources.checkDSP)
-                let emitter: AVAudioSourceNode
-                if product, !isCheck, let sEngine = resources.sceneEngine, let flag = resources.useCustomLayersPtr {
-                    emitter = Self.productMonoSource(
-                        sceneEngine: sEngine,
-                        channelIndex: Int32(idx),
-                        fallbackPointer: pointer,
-                        useCustomFlag: flag,
-                        format: mono
-                    )
-                } else {
-                    emitter = Self.monoSource(pointer: pointer, format: mono)
-                }
+                let emitter = Self.monoSource(pointer: reference, format: mono)
                 newEngine.attach(emitter)
                 newEngine.connect(emitter, to: space, fromBus: 0, toBus: space.nextAvailableInputBus, format: mono)
                 Self.configureSpatialEmitter(emitter)
-                if isCheck {
-                    resources.checkNode = emitter
-                } else {
-                    resources.spatialNodes.append(emitter)
-                }
+                resources.checkNode = emitter
             }
             newEngine.prepare()
             return
         }
 
+        guard let ptr = noise_create(sr, seed) else {
+            throw NSError(domain: "Still.Audio", code: 2)
+        }
         let node = Self.makeStereoSource(pointer: ptr, format: format)
         resources.primaryDSP = ptr
         resources.stereoSource = node
@@ -529,7 +564,13 @@ private final class EngineResources: @unchecked Sendable {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         let names = outputs.map(\.portName).joined(separator: ", ")
         let builtInSpeaker = !outputs.isEmpty && outputs.allSatisfy { $0.portType == .builtInSpeaker }
-        return (names, false, builtInSpeaker)
+        let current = OutputRouteDescriptor(
+            portSignature: Set(outputs.map { "\($0.portType.rawValue):\($0.uid)" }),
+            hasNonSpeakerOutput: outputs.contains { $0.portType != .builtInSpeaker }
+        )
+        let lostPrivateRoute = Self.didLosePrivateRoute(previous: lastIOSRoute, current: current)
+        lastIOSRoute = current
+        return (names, lostPrivateRoute, builtInSpeaker)
         #endif
     }
 

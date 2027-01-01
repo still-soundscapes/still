@@ -17,3 +17,4 @@ if [ "$(uname -s)" = "Darwin" ] && command -v swiftc >/dev/null 2>&1; then
   -lc++ -o .test-build/AudioLifecycle
  .test-build/AudioLifecycle
 fi
+python3 -m unittest discover -s Tests -p "test_*.py"

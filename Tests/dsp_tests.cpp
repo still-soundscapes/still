@@ -6,6 +6,7 @@
 #include <chrono>
 #include <iostream>
 #include <algorithm>
+#include <thread>
 static constexpr double pi=3.141592653589793;
 using C=std::complex<double>;
 void fft(std::vector<C>& a){int n=int(a.size());for(int i=1,j=0;i<n;i++){int bit=n>>1;for(;j&bit;bit>>=1)j^=bit;j^=bit;if(i<j)std::swap(a[i],a[j]);}for(int len=2;len<=n;len<<=1){C wlen=std::polar(1.,-2*pi/len);for(int i=0;i<n;i+=len){C w=1;for(int j=0;j<len/2;j++){C u=a[i+j],v=a[i+j+len/2]*w;a[i+j]=u+v;a[i+j+len/2]=u-v;w*=wlen;}}}}
@@ -284,7 +285,293 @@ void sceneTests() {
   std::cout<<"PASS cached structural-change crossfade block-invariance\n";
  }
 }
+void v3SceneTests() {
+ // 1. Direct coverage of all 8 v3 worlds at 44.1 / 48 / 96 kHz across slider extremes.
+ for (double sr : {44100., 48000., 96000.}) {
+  auto *eng = noise_scene_create(sr, 2026);
+  assert(eng != nullptr);
+  // Invalid submissions must be rejected without poisoning state or queue.
+  StillSceneControls bad{};
+  bad.sceneId = -1; assert(!noise_scene_submit(eng, bad));
+  bad.sceneId = STILL_SCENE_COUNT; assert(!noise_scene_submit(eng, bad));
+  bad.sceneId = 0; bad.volume = -0.1f; assert(!noise_scene_submit(eng, bad));
+  bad.volume = 1.5f; assert(!noise_scene_submit(eng, bad));
+  bad.volume = NAN; assert(!noise_scene_submit(eng, bad));
+  bad.volume = 0.7f; bad.primary = NAN; assert(!noise_scene_submit(eng, bad));
+  bad.primary = 0.5; bad.timerSeconds = -1; assert(!noise_scene_submit(eng, bad));
+  bad.timerSeconds = 99999; assert(!noise_scene_submit(eng, bad));
+  bad.timerSeconds = 0; bad.timerStartRemaining = NAN; assert(!noise_scene_submit(eng, bad));
+
+  std::vector<float> buf(1024);
+  uint32_t rev = 1;
+  for (int32_t s = 0; s < STILL_SCENE_COUNT; ++s) {
+   for (double v : {0.0, 0.5, 1.0}) {
+    StillSceneControls c{};
+    c.sceneId = s; c.volume = 0.7f;
+    c.primary = v; c.secondary = v; c.tertiary = v;
+    c.playing = 1; c.timerSeconds = 0; c.timerStartRemaining = -1; c.timerRevision = rev++;
+    assert(noise_scene_submit(eng, c));
+    double energy = 0.0;
+    for (int blk = 0; blk < 12; ++blk) {
+     for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) {
+      noise_scene_render_channel(eng, ch, int64_t(blk * 1024), buf.data(), 1024);
+      for (float x : buf) {
+       assert(std::isfinite(x) && std::abs(x) <= 1.85f);
+       energy += double(x) * double(x);
+      }
+     }
+    }
+    assert(energy > 1e-4);
+   }
+  }
+  noise_scene_destroy(eng);
+ }
+ std::cout<<"PASS v3SceneTests all 8 worlds at 44.1/48/96 kHz and invalid submission rejection\n";
+
+ // 2. P0 regression: callbacks > 4096 frames must advance synthesis and sleep timer by EXACTLY 1x,
+ // including ring-buffer overrun sizes (32769, 65536) without drifting emitters or timer.
+ for (uint32_t blockSize : {4096u, 4097u, 8192u, 16384u, 32768u, 32769u, 65536u}) {
+  const double sr = 48000.0;
+  auto *eng = noise_scene_create(sr, 77);
+  StillSceneControls c{};
+  c.sceneId = STILL_SCENE_VEIL; c.volume = 0.7f;
+  c.primary = 0.5; c.secondary = 0.5; c.tertiary = 0.5;
+  c.playing = 1; c.timerSeconds = 60.0; c.timerStartRemaining = -1.0; c.timerRevision = 1;
+  assert(noise_scene_submit(eng, c));
+
+  std::vector<float> buf(blockSize);
+  const bool expectOverrun = blockSize > 32768u;
+  const int callbacks = expectOverrun ? 4 : 10;
+  for (int blk = 0; blk < callbacks; ++blk) {
+   if (expectOverrun) {
+    const uint32_t prefix = blockSize - 32768u;
+    for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) {
+     noise_scene_render_channel(eng, ch, 0, buf.data(), blockSize);
+     for (float x : buf) assert(std::isfinite(x));
+     if (ch == 0) {
+      double chEnergy = 0.0;
+      for (float x : buf) chEnergy += double(x) * double(x);
+      assert(chEnergy > 1e-5);
+     } else {
+      for (uint32_t i = 0; i < prefix; ++i) {
+       assert(buf[i] == 0.0f && "Overrun prefix must be zero-filled");
+      }
+      double suffixEnergy = 0.0;
+      for (uint32_t i = prefix; i < blockSize; ++i) suffixEnergy += double(buf[i]) * double(buf[i]);
+      assert(suffixEnergy > 1e-5);
+     }
+    }
+   } else {
+    // Deliberately pull channels in reverse order AND repeat sampleTime = 0 to prove
+    // ring-buffer cursors ignore stale/invalid CoreAudio timestamps and arbitrary pull orders.
+    for (int32_t ch = STILL_SCENE_EMITTERS - 1; ch >= 0; --ch) {
+     noise_scene_render_channel(eng, ch, 0, buf.data(), blockSize);
+     double chEnergy = 0.0;
+     for (float x : buf) { assert(std::isfinite(x)); chEnergy += double(x) * double(x); }
+     assert(chEnergy > 1e-5);
+    }
+   }
+  }
+  const double elapsed = double(callbacks) * double(blockSize) / sr;
+  const double expectedRem = 60.0 - elapsed;
+  const double actualRem = noise_scene_remaining(eng);
+  assert(std::abs(actualRem - expectedRem) < 0.25 && "Large callback must advance timer exactly 1x");
+  if (expectOverrun) {
+   std::vector<float> follow(1024);
+   for (int32_t ch = STILL_SCENE_EMITTERS - 1; ch >= 0; --ch) {
+    noise_scene_render_channel(eng, ch, 0, follow.data(), 1024);
+    double followEnergy = 0.0;
+    for (float x : follow) { assert(std::isfinite(x)); followEnergy += double(x) * double(x); }
+    assert(followEnergy > 1e-5 && "Follow-up pull after overrun must stay synchronized");
+   }
+  }
+  assert(noise_scene_timer_revision(eng) == 1);
+  assert(noise_scene_finished(eng) == 0);
+  noise_scene_destroy(eng);
+ }
+ std::cout<<"PASS v3SceneTests large callbacks (4096..65536 incl. overrun) advance timer 1x with repeated sampleTime=0\n";
+
+ // 2b. Concurrent render_channel contention test (TSan + missed_frames reconciliation).
+ {
+  const double sr = 48000.0;
+  auto *eng = noise_scene_create(sr, 55);
+  StillSceneControls c{};
+  c.sceneId = STILL_SCENE_VEIL; c.volume = 0.7f;
+  c.primary = 0.5; c.secondary = 0.5; c.tertiary = 0.5;
+  c.playing = 1; c.timerSeconds = 60.0; c.timerStartRemaining = -1.0; c.timerRevision = 1;
+  assert(noise_scene_submit(eng, c));
+
+  std::thread t0([&]() {
+   std::vector<float> b(1024);
+   for (int i = 0; i < 200; ++i) {
+    noise_scene_render_channel(eng, 0, 0, b.data(), 1024);
+    for (float x : b) assert(std::isfinite(x));
+   }
+  });
+  std::thread t1([&]() {
+   std::vector<float> b(1024);
+   for (int i = 0; i < 200; ++i) {
+    noise_scene_render_channel(eng, 1, 0, b.data(), 1024);
+    for (float x : b) assert(std::isfinite(x));
+   }
+  });
+  t0.join();
+  t1.join();
+
+  std::vector<float> buf(1024);
+  for (int blk = 0; blk < 4; ++blk) {
+   for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) {
+    noise_scene_render_channel(eng, ch, 0, buf.data(), 1024);
+    double energy = 0.0;
+    for (float x : buf) { assert(std::isfinite(x)); energy += double(x) * double(x); }
+    // Channels 2..11 were idle during the contention loop; blk 0 resyncs their cursor,
+    // and blk >= 1 must produce live synchronized audio on every channel.
+    if (blk >= 1 || ch < 2) {
+     assert(energy > 1e-5);
+    }
+   }
+  }
+  const double rem = noise_scene_remaining(eng);
+  assert(rem > 50.0 && rem <= 60.0);
+  noise_scene_destroy(eng);
+ }
+ std::cout<<"PASS v3SceneTests concurrent render_channel contention and reconciliation\n";
+
+ // 3. Direct A->B->A reversal continuity, A->B->C deferred transition, and paused scene snap.
+ {
+  const double sr = 48000.0;
+  auto *eng = noise_scene_create(sr, 33);
+  std::vector<float> buf(1024), ch0(1024);
+  StillSceneControls c{};
+  c.volume = 0.7f; c.primary = 0.5; c.secondary = 0.5; c.tertiary = 0.5;
+  c.playing = 1; c.timerSeconds = 0; c.timerStartRemaining = -1; c.timerRevision = 1;
+  auto renderAll = [&](int blocks) {
+   for (int b = 0; b < blocks; ++b) {
+    for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) {
+     float *dst = (ch == 0) ? ch0.data() : buf.data();
+     noise_scene_render_channel(eng, ch, 0, dst, 1024);
+     double e = 0.0;
+     for (uint32_t i = 0; i < 1024; ++i) {
+      assert(std::isfinite(dst[i]) && std::abs(dst[i]) <= 1.85f);
+      e += double(dst[i]) * double(dst[i]);
+     }
+     if (ch == 0 && b >= 0) assert(e > 1e-5);
+    }
+   }
+  };
+  // Direct Veil -> Cabin -> Veil reversal within first 180 ms.
+  c.sceneId = STILL_SCENE_VEIL; assert(noise_scene_submit(eng, c)); renderAll(8);
+  c.sceneId = STILL_SCENE_CABIN; assert(noise_scene_submit(eng, c)); renderAll(2);
+  const float lastBeforeRev = ch0.back();
+  c.sceneId = STILL_SCENE_VEIL; assert(noise_scene_submit(eng, c)); renderAll(1);
+  const float firstAfterRev = ch0.front();
+  assert(std::abs(firstAfterRev - lastBeforeRev) <= 0.35f && "A->B->A reversal must stay continuous");
+  renderAll(12);
+  assert(noise_scene_active_id(eng) == STILL_SCENE_VEIL && "A->B->A reversal must settle back on Veil");
+
+  // Deferred Veil -> Cabin -> Rain transition.
+  c.sceneId = STILL_SCENE_CABIN; assert(noise_scene_submit(eng, c)); renderAll(2);
+  c.sceneId = STILL_SCENE_RAIN; assert(noise_scene_submit(eng, c)); renderAll(1);
+  assert(noise_scene_active_id(eng) == STILL_SCENE_CABIN && "Rain must defer until active Cabin crossfade completes");
+  renderAll(24);
+  assert(noise_scene_active_id(eng) == STILL_SCENE_RAIN && "Deferred transition must arrive on Rain");
+  noise_scene_destroy(eng);
+
+  // Exact ring-boundary lag (32,768 frames behind, then +1,024 -> behind == rem == 1,024).
+  auto *bnd = noise_scene_create(sr, 88);
+  c.sceneId = STILL_SCENE_VEIL; c.playing = 1; assert(noise_scene_submit(bnd, c));
+  for (int b = 0; b < 32; ++b) noise_scene_render_channel(bnd, 0, 0, buf.data(), 1024);
+  noise_scene_render_channel(bnd, 0, 0, buf.data(), 1024); // write_pos = 33792; ch 1 behind = 1024 == rem
+  noise_scene_render_channel(bnd, 1, 0, buf.data(), 1024); // must zero-fill AND snap ch 1 to write_pos
+  for (float x : buf) assert(x == 0.0f && "Overwritten boundary callback must emit zeros");
+  noise_scene_render_channel(bnd, 0, 0, ch0.data(), 1024);
+  noise_scene_render_channel(bnd, 1, 0, buf.data(), 1024);
+  double bndEnergy = 0.0;
+  for (float x : buf) { assert(std::isfinite(x)); bndEnergy += double(x) * double(x); }
+  assert(bndEnergy > 1e-5 && "Channel 1 must recover immediately after exact ring-boundary lag");
+  noise_scene_destroy(bnd);
+
+  // Natural 2.56 s pause silence threshold alignment.
+  auto *nat = noise_scene_create(sr, 44);
+  c.sceneId = STILL_SCENE_VEIL; c.playing = 1; assert(noise_scene_submit(nat, c));
+  for (int b = 0; b < 40; ++b) {
+   for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) noise_scene_render_channel(nat, ch, 0, buf.data(), 1024);
+  }
+  c.playing = 0; assert(noise_scene_submit(nat, c));
+  for (int b = 0; b < 120; ++b) { // 2.56 s @ 48 kHz
+   for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) noise_scene_render_channel(nat, ch, 0, buf.data(), 1024);
+  }
+  for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) {
+   noise_scene_render_channel(nat, ch, 0, buf.data(), 1024);
+   for (float x : buf) assert(x == 0.0f && "Natural 2.56 s pause must reach exact zero");
+  }
+  noise_scene_destroy(nat);
+
+  // Immediate pause + mark_paused with lagging emitter must discard cached pre-pause audio and snap scene.
+  auto *imm = noise_scene_create(sr, 66);
+  c.sceneId = STILL_SCENE_VEIL; c.playing = 1; assert(noise_scene_submit(imm, c));
+  for (int b = 0; b < 40; ++b) {
+   for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) noise_scene_render_channel(imm, ch, 0, buf.data(), 1024);
+  }
+  // Advance ONLY ch 0 so ch 1 lags behind with pre-pause Veil cached in the ring buffer.
+  noise_scene_render_channel(imm, 0, 0, ch0.data(), 1024);
+  noise_scene_mark_paused(imm);
+  c.sceneId = STILL_SCENE_TRAIN; c.playing = 1; assert(noise_scene_submit(imm, c));
+  noise_scene_render_channel(imm, 1, 0, buf.data(), 1024);
+  assert(std::abs(buf[0]) < 0.02f && "Lagging emitter after mark_paused must not replay pre-pause Veil");
+  assert(noise_scene_active_id(imm) == STILL_SCENE_TRAIN && "mark_paused must snap directly to Train");
+  double resumeEnergy = 0.0;
+  for (int b = 0; b < 6; ++b) {
+   for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) {
+    float *dst = (ch == 1) ? ch0.data() : buf.data();
+    noise_scene_render_channel(imm, ch, 0, dst, 1024);
+   }
+   for (float x : ch0) resumeEnergy += double(x) * double(x);
+  }
+  assert(resumeEnergy > 1e-4 && "Resume after mark_paused must ramp Train audio back up");
+  noise_scene_destroy(imm);
+ }
+ std::cout<<"PASS v3SceneTests A->B->A reversal, A->B->C deferral, boundary lag, and paused scene snap\n";
+
+ // 4. Bypass atomic toggle, timer expiry silence, and paused telemetry zeroing.
+ {
+  const double sr = 48000.0;
+  auto *eng = noise_scene_create(sr, 99);
+  assert(noise_scene_get_bypass(eng) == 0);
+  noise_scene_set_bypass(eng, 1);
+  assert(noise_scene_get_bypass(eng) == 1);
+  noise_scene_set_bypass(eng, 0);
+  assert(noise_scene_get_bypass(eng) == 0);
+
+  StillSceneControls c{};
+  c.sceneId = STILL_SCENE_STEAM; c.volume = 0.7f;
+  c.primary = 0.5; c.secondary = 0.5; c.tertiary = 0.5;
+  c.playing = 1; c.timerSeconds = 0.25; c.timerStartRemaining = -1; c.timerRevision = 7;
+  assert(noise_scene_submit(eng, c));
+  std::vector<float> buf(4096);
+  for (int b = 0; b < 6; ++b) {
+   for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) {
+    noise_scene_render_channel(eng, ch, 0, buf.data(), 4096);
+   }
+  }
+  assert(noise_scene_finished(eng) == 1);
+  assert(noise_scene_remaining(eng) == 0.0);
+  // Wait for gate fade-out to settle, then verify zero output and zero telemetry.
+  for (int b = 0; b < 80; ++b) {
+   for (int32_t ch = 0; ch < STILL_SCENE_EMITTERS; ++ch) {
+    noise_scene_render_channel(eng, ch, 0, buf.data(), 4096);
+   }
+  }
+  for (float x : buf) assert(x == 0.0f);
+  auto tel = noise_scene_telemetry(eng);
+  assert(tel.lowEnergy == 0.0f && tel.midEnergy == 0.0f && tel.highEnergy == 0.0f && tel.transientPulse == 0.0f && tel.envelopeDepth == 0.0f);
+  noise_scene_destroy(eng);
+ }
+ std::cout<<"PASS v3SceneTests atomic bypass, timer expiry silence, and paused telemetry zeroing\n";
+}
+
 int main(){
+ v3SceneTests();
  sceneTests();
  uint64_t state[4]={1,2,3,4};uint64_t expected[]={0x2800001ULL,0x3800067ULL,0xcc00003800067ULL,0xcc201994400b2ULL,0x8012a2019ac433cdULL,0x8a69978acdee33baULL,0xc271134733154abdULL,0xac2ba09179169e97ULL};
  for(auto n:expected)assert(noise_rng_next(state)==n);

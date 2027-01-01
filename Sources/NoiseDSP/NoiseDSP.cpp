@@ -1038,6 +1038,21 @@ int noise_scene_submit(NoiseSceneEngine *engine, StillSceneControls controls) {
     return engine->impl.submit(controls);
 }
 
+void noise_scene_set_bypass(NoiseSceneEngine *engine, int32_t bypass) {
+    if (!engine) return;
+    engine->impl.custom_layer_bypass.store(bypass != 0 ? 1 : 0, std::memory_order_release);
+}
+
+int32_t noise_scene_get_bypass(NoiseSceneEngine *engine) {
+    if (!engine) return 0;
+    return engine->impl.custom_layer_bypass.load(std::memory_order_acquire);
+}
+
+void noise_scene_mark_paused(NoiseSceneEngine *engine) {
+    if (!engine) return;
+    engine->impl.mark_paused();
+}
+
 void noise_scene_layout(int32_t sceneId, double primary, double secondary, double tertiary, StillSceneLayout *outLayout) {
     if (!outLayout) return;
     still_v3::get_scene_layout(sceneId, primary, secondary, tertiary, *outLayout);
@@ -1071,6 +1086,11 @@ uint32_t noise_scene_timer_revision(NoiseSceneEngine *engine) {
 int noise_scene_finished(NoiseSceneEngine *engine) {
     if (!engine) return 0;
     return engine->impl.finished_flag.load(std::memory_order_relaxed) != 0 ? 1 : 0;
+}
+
+int32_t noise_scene_active_id(NoiseSceneEngine *engine) {
+    if (!engine) return -1;
+    return engine->impl.active_scene_id.load(std::memory_order_relaxed);
 }
 
 NoiseVisualTelemetry noise_scene_telemetry(NoiseSceneEngine *engine) {

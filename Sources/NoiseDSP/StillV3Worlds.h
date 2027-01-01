@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1585,7 +1586,7 @@ struct SteamV3 : V3SceneBase {
             spherical_xyz(1.30, jaz[i], jel[i], out.emitters[6 + i].x, out.emitters[6 + i].y, out.emitters[6 + i].z);
             out.emitters[6 + i].reverbBlend = 0.08f;
             out.emitters[6 + i].motionKind = (i >= 4) ? STILL_MOTION_OVERHEAD_ARC : STILL_MOTION_WANDER;
-            out.emitters[6 + i].motionPeriod = (i % 2 == 0 ? 1.0f : -1.0f) * (23.0f + i * 3.0f);
+            out.emitters[6 + i].motionPeriod = (i >= 4 && i % 2 != 0 ? -1.0f : 1.0f) * (23.0f + i * 3.0f);
             out.emitters[6 + i].motionAmount = 0.18f;
             out.emitters[6 + i].motionPhase = (float)(i * 1.05);
         }
@@ -1965,6 +1966,7 @@ struct TrainV3 : V3SceneBase {
     RNG rng;
     DualFractionalNoise bogie_m, bogie_s;
     Biquad bogie_hp, bogie_lp1, bogie_lp2;
+    Biquad bogie_side_hp, bogie_side_lp;
     Biquad mode53, mode100, mode154;
     Biquad sleeper_mod_bp;
     double trac_phase = 0.0;
@@ -2011,6 +2013,8 @@ struct TrainV3 : V3SceneBase {
         bogie_hp.set_hp(36.0, 0.75, fs);
         bogie_lp1.set_lp(155.0, 0.72, fs);
         bogie_lp2.set_lp(210.0, 0.72, fs);
+        bogie_side_hp.set_hp(36.0, 0.75, fs);
+        bogie_side_lp.set_lp(155.0, 0.72, fs);
         mode53.set_bp(52.7, 4.2, fs);
         mode100.set_bp(98.0, 2.5, fs);
         mode154.set_bp(152.0, 2.4, fs);
@@ -2213,7 +2217,7 @@ struct TrainV3 : V3SceneBase {
             if (trac_phase >= TWO_PI) trac_phase -= TWO_PI;
             double traction = (0.76 * std::sin(trac_phase) + 0.18 * std::sin(2.0 * trac_phase + 0.3)) * 0.32;
             double sub_c = (bogie_raw + modes + traction) * steady_roll * (1.0 + 0.18 * switch_env) * 0.42;
-            double sub_s = bogie_lp1.process(bogie_hp.process(bs)) * 0.04;
+            double sub_s = bogie_side_lp.process(bogie_side_hp.process(bs)) * 0.04;
             ch[0][n] = (float)out_lp[0].process(out_hp[0].process(sub_c + sub_s));
             ch[1][n] = (float)out_lp[1].process(out_hp[1].process(sub_c - sub_s));
 
@@ -2288,7 +2292,9 @@ inline double scene_loudness_trim(int32_t sceneId) {
 // Unified 12-Emitter Production Scene Engine Host
 // ============================================================================
 struct SceneEngineImpl {
-    static constexpr uint32_t MAX_BLOCK = 4096;
+    static constexpr uint32_t RING_FRAMES = 32768; // power of 2; ~170 ms @ 192 kHz, ~682 ms @ 48 kHz
+    static constexpr uint32_t RING_MASK = RING_FRAMES - 1;
+    static constexpr uint32_t SYNTH_CHUNK = 4096;
 
     double fs = 48000.0;
     std::array<std::unique_ptr<V3SceneBase>, STILL_SCENE_COUNT> scenes;
@@ -2296,6 +2302,19 @@ struct SceneEngineImpl {
     // Lock-free SPSC control queue (64 slots)
     StillSceneControls queue[64]{};
     std::atomic<uint32_t> read_idx{0}, write_idx{0};
+    std::atomic<int32_t> custom_layer_bypass{0};
+#ifndef NDEBUG
+    std::atomic<bool> submitting{false};
+    struct SubmitGuard {
+        std::atomic<bool> &flag;
+        explicit SubmitGuard(std::atomic<bool> &f) : flag(f) {
+            const bool concurrent = flag.exchange(true, std::memory_order_acq_rel);
+            assert(!concurrent && "noise_scene_submit requires a single producer thread");
+            (void)concurrent;
+        }
+        ~SubmitGuard() { flag.store(false, std::memory_order_release); }
+    };
+#endif
 
     // Active audio-thread state
     StillSceneControls target{};
@@ -2319,12 +2338,32 @@ struct SceneEngineImpl {
     std::atomic<float> tel_env{0.0f};
     double sm_low = 0.0, sm_mid = 0.0, sm_high = 0.0, sm_pulse = 0.0, sm_env = 0.0;
 
-    // Pre-allocated 12-channel render cache (zero allocations on audio thread!)
-    std::atomic_flag render_lock = ATOMIC_FLAG_INIT;
-    int64_t cached_sample_time = INT64_MIN;
-    uint32_t cached_frames = 0;
-    std::array<std::array<float, MAX_BLOCK>, STILL_SCENE_EMITTERS> out_buf{};
-    std::array<std::array<float, MAX_BLOCK>, STILL_SCENE_EMITTERS> tmp_buf{};
+    std::atomic<uint32_t> pause_reset_epoch{0};
+    uint32_t seen_pause_epoch = 0;
+    bool pending_pause_reset = false;
+    std::atomic<int32_t> active_scene_id{STILL_SCENE_VEIL};
+
+    // Pre-allocated 12-channel ring buffer & chunk scratch buffers (zero RT allocations)
+    std::atomic<bool> render_busy{false};
+    struct RenderBusyGuard {
+        std::atomic<bool> &flag;
+        bool acquired;
+        explicit RenderBusyGuard(std::atomic<bool> &f)
+            : flag(f), acquired(!f.exchange(true, std::memory_order_acquire)) {}
+        ~RenderBusyGuard() {
+            if (acquired) flag.store(false, std::memory_order_release);
+        }
+    };
+    uint64_t write_pos = 0;
+    std::array<uint64_t, STILL_SCENE_EMITTERS> read_pos{};
+    std::array<std::atomic<uint64_t>, STILL_SCENE_EMITTERS> missed_frames{};
+    std::array<std::array<float, RING_FRAMES>, STILL_SCENE_EMITTERS> ring_buf{};
+    std::array<std::array<float, SYNTH_CHUNK>, STILL_SCENE_EMITTERS> synth_buf{};
+    std::array<std::array<float, SYNTH_CHUNK>, STILL_SCENE_EMITTERS> tmp_buf{};
+
+    void mark_paused() {
+        pause_reset_epoch.fetch_add(1, std::memory_order_release);
+    }
 
     SceneEngineImpl(double sampleRate, uint64_t seed) : fs(sampleRate) {
         scenes[STILL_SCENE_VEIL]     = std::make_unique<VeilV3>(fs, seed + 101);
@@ -2341,6 +2380,9 @@ struct SceneEngineImpl {
     }
 
     int submit(const StillSceneControls &ctrl) {
+#ifndef NDEBUG
+        SubmitGuard guard(submitting);
+#endif
         if (ctrl.sceneId < 0 || ctrl.sceneId >= STILL_SCENE_COUNT) return 0;
         if (!std::isfinite(ctrl.volume) || ctrl.volume < 0.0f || ctrl.volume > 1.0f) return 0;
         if (!std::isfinite(ctrl.primary) || !std::isfinite(ctrl.secondary) || !std::isfinite(ctrl.tertiary)) return 0;
@@ -2353,8 +2395,8 @@ struct SceneEngineImpl {
         return 1;
     }
 
-    void render_all_12_locked(uint32_t frames) {
-        uint32_t n = std::min(frames, MAX_BLOCK);
+    void render_all_12_chunk(uint32_t frames) {
+        uint32_t n = std::min(frames, SYNTH_CHUNK);
         // Drain lock-free control queue
         auto rd = read_idx.load(std::memory_order_relaxed);
         auto wr = write_idx.load(std::memory_order_acquire);
@@ -2373,28 +2415,58 @@ struct SceneEngineImpl {
             finished_flag.store(0, std::memory_order_relaxed);
         }
 
-        if (target.sceneId != active_scene) {
-            prev_scene = active_scene;
-            active_scene = target.sceneId;
-            xfade_pos = 0.0;
-            // Snap controls immediately on the newly entering scene so no stale slider jump occurs
+        if (pending_pause_reset) {
+            pending_pause_reset = false;
+            gate = 0.0;
+            xfade_pos = 1.0;
+            active_scene = prev_scene = target.sceneId;
+            cur_vol = std::clamp((double)target.volume, 0.0, 1.0);
             auto &sc = scenes[active_scene];
             sc->p0 = sc->t0 = std::clamp(target.primary, 0.0, 1.0);
             sc->p1 = sc->t1 = std::clamp(target.secondary, 0.0, 1.0);
             sc->p2 = sc->t2 = std::clamp(target.tertiary, 0.0, 1.0);
+            sm_low = sm_mid = sm_high = sm_pulse = sm_env = 0.0;
+        }
+
+        if (target.sceneId != active_scene) {
+            if (gate < 5e-4) {
+                prev_scene = active_scene = target.sceneId;
+                xfade_pos = 1.0;
+                auto &sc = scenes[active_scene];
+                sc->p0 = sc->t0 = std::clamp(target.primary, 0.0, 1.0);
+                sc->p1 = sc->t1 = std::clamp(target.secondary, 0.0, 1.0);
+                sc->p2 = sc->t2 = std::clamp(target.tertiary, 0.0, 1.0);
+            } else if (xfade_pos >= 1.0) {
+                prev_scene = active_scene;
+                active_scene = target.sceneId;
+                xfade_pos = 0.0;
+                // Snap controls immediately on the newly entering scene so no stale slider jump occurs
+                auto &sc = scenes[active_scene];
+                sc->p0 = sc->t0 = std::clamp(target.primary, 0.0, 1.0);
+                sc->p1 = sc->t1 = std::clamp(target.secondary, 0.0, 1.0);
+                sc->p2 = sc->t2 = std::clamp(target.tertiary, 0.0, 1.0);
+            } else if (target.sceneId == prev_scene) {
+                // Smooth reversal: swap roles and invert crossfade angle continuously
+                std::swap(active_scene, prev_scene);
+                xfade_pos = 1.0 - xfade_pos;
+                scenes[active_scene]->set_controls(target.primary, target.secondary, target.tertiary);
+            }
+            // Else: third scene requested mid-fade; keep target.sceneId latched and finish
+            // the current <180 ms crossfade first so prev_scene is never abruptly cut.
         } else {
             scenes[active_scene]->set_controls(target.primary, target.secondary, target.tertiary);
         }
 
         float *out_ptrs[STILL_SCENE_EMITTERS];
-        for (int c = 0; c < STILL_SCENE_EMITTERS; ++c) out_ptrs[c] = out_buf[c].data();
+        for (int c = 0; c < STILL_SCENE_EMITTERS; ++c) out_ptrs[c] = synth_buf[c].data();
 
         bool is_playing = (target.playing != 0) && (finished_flag.load(std::memory_order_relaxed) == 0);
 
         // If completely silent and paused, zero cleanly with minimal CPU
-        if (!is_playing && gate < 1e-6) {
+        if (!is_playing && gate < 5e-4) {
             gate = 0.0;
-            for (int c = 0; c < STILL_SCENE_EMITTERS; ++c) std::fill_n(out_buf[c].data(), n, 0.0f);
+            active_scene_id.store(active_scene, std::memory_order_relaxed);
+            for (int c = 0; c < STILL_SCENE_EMITTERS; ++c) std::fill_n(synth_buf[c].data(), n, 0.0f);
             remain_tenths.store(remaining < 0.0 ? UINT32_MAX : (uint32_t)std::llround(remaining * 10.0), std::memory_order_relaxed);
             applied_timer_rev.store(timer_rev, std::memory_order_release);
             tel_low.store(0.0f, std::memory_order_relaxed);
@@ -2445,9 +2517,9 @@ struct SceneEngineImpl {
             }
 
             for (int c = 0; c < STILL_SCENE_EMITTERS; ++c) {
-                double s = (double)out_buf[c][i] * w_act + (crossfading ? (double)tmp_buf[c][i] * w_prv : 0.0);
+                double s = (double)synth_buf[c][i] * w_act + (crossfading ? (double)tmp_buf[c][i] * w_prv : 0.0);
                 s = soft_clip(s * master, 0.55);
-                out_buf[c][i] = (float)s;
+                synth_buf[c][i] = (float)s;
                 double s2 = s * s;
                 if (c < 4) e_low += s2;
                 else if (c < 8) e_mid += s2;
@@ -2460,6 +2532,7 @@ struct SceneEngineImpl {
 
         remain_tenths.store(remaining < 0.0 ? UINT32_MAX : (uint32_t)std::llround(remaining * 10.0), std::memory_order_relaxed);
         applied_timer_rev.store(timer_rev, std::memory_order_release);
+        active_scene_id.store(active_scene, std::memory_order_relaxed);
 
         // Update lock-free visual telemetry (normalized perceptual RMS -> [0..1])
         double inv = 1.0 / std::max(1.0, (double)(n * 4));
@@ -2486,24 +2559,74 @@ struct SceneEngineImpl {
     }
 
     void render_channel(int32_t ch_idx, int64_t sampleTime, float *dst, uint32_t frames) {
+        (void)sampleTime;
         if (!dst || frames == 0) return;
         if (ch_idx < 0 || ch_idx >= STILL_SCENE_EMITTERS) {
             std::fill_n(dst, frames, 0.0f);
             return;
         }
+        const size_t ch = (size_t)ch_idx;
+        RenderBusyGuard guard(render_busy);
+        if (!guard.acquired) {
+            missed_frames[ch].fetch_add(frames, std::memory_order_relaxed);
+            std::fill_n(dst, frames, 0.0f);
+            return;
+        }
+        const uint32_t pe = pause_reset_epoch.load(std::memory_order_acquire);
+        if (pe != seen_pause_epoch) {
+            seen_pause_epoch = pe;
+            for (size_t c = 0; c < STILL_SCENE_EMITTERS; ++c) {
+                read_pos[c] = write_pos;
+                missed_frames[c].store(0, std::memory_order_relaxed);
+            }
+            pending_pause_reset = true;
+        }
+        const uint64_t missed = missed_frames[ch].exchange(0, std::memory_order_relaxed);
+        read_pos[ch] += missed;
         uint32_t done = 0;
         while (done < frames) {
-            uint32_t chunk = std::min(frames - done, MAX_BLOCK);
-            int64_t chunk_time = sampleTime + (int64_t)done;
-            while (render_lock.test_and_set(std::memory_order_acquire)) {}
-            if (cached_sample_time != chunk_time || cached_frames != chunk) {
-                render_all_12_locked(chunk);
-                cached_sample_time = chunk_time;
-                cached_frames = chunk;
+            if (write_pos > read_pos[ch] && (write_pos - read_pos[ch]) > RING_FRAMES) {
+                uint64_t earliest_avail = write_pos - RING_FRAMES;
+                uint64_t behind = earliest_avail - read_pos[ch];
+                uint64_t rem = (uint64_t)(frames - done);
+                if (behind < rem) {
+                    std::fill_n(dst + done, (size_t)behind, 0.0f);
+                    read_pos[ch] = earliest_avail;
+                    done += (uint32_t)behind;
+                } else {
+                    // Entire remaining callback overwritten (including exact ring boundary):
+                    // silence this callback and snap in phase with write_pos so the emitter recovers.
+                    std::fill_n(dst + done, (size_t)rem, 0.0f);
+                    read_pos[ch] = write_pos;
+                    done = frames;
+                }
+                if (done >= frames) break;
             }
-            std::memcpy(dst + done, out_buf[ch_idx].data(), chunk * sizeof(float));
-            render_lock.clear(std::memory_order_release);
-            done += chunk;
+            uint32_t slice = std::min(frames - done, RING_FRAMES / 2);
+            uint64_t needed = read_pos[ch] + slice;
+            while (write_pos < needed) {
+                uint32_t to_synth = (uint32_t)std::min<uint64_t>(needed - write_pos, SYNTH_CHUNK);
+                render_all_12_chunk(to_synth);
+                uint32_t w_off = (uint32_t)(write_pos & RING_MASK);
+                uint32_t first = std::min(to_synth, RING_FRAMES - w_off);
+                uint32_t second = to_synth - first;
+                for (size_t c = 0; c < STILL_SCENE_EMITTERS; ++c) {
+                    std::memcpy(ring_buf[c].data() + w_off, synth_buf[c].data(), first * sizeof(float));
+                    if (second > 0) {
+                        std::memcpy(ring_buf[c].data(), synth_buf[c].data() + first, second * sizeof(float));
+                    }
+                }
+                write_pos += to_synth;
+            }
+            uint32_t r_off = (uint32_t)(read_pos[ch] & RING_MASK);
+            uint32_t first = std::min(slice, RING_FRAMES - r_off);
+            uint32_t second = slice - first;
+            std::memcpy(dst + done, ring_buf[ch].data() + r_off, first * sizeof(float));
+            if (second > 0) {
+                std::memcpy(dst + done + first, ring_buf[ch].data(), second * sizeof(float));
+            }
+            read_pos[ch] += slice;
+            done += slice;
         }
     }
 };

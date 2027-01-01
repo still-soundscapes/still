@@ -14,7 +14,7 @@ struct ContentView: View {
     @State private var playTapFeedbackCount = 0
 
     private var surface: AppSurface { AppSurface.forScheme(colorScheme, contrast: contrast) }
-    private var palette: ScenePalette { model.preferences.scene.palette(for: colorScheme) }
+    private var palette: ScenePalette { model.preferences.scene.palette(for: colorScheme, contrast: contrast) }
 
     var body: some View {
         GeometryReader { geo in
@@ -94,31 +94,45 @@ struct ContentView: View {
     private func heroStage(artHeight: CGFloat) -> some View {
         let liftTitle = model.preferences.scene != .veil && model.preferences.scene != .cabin
         return VStack(spacing: 0) {
-            ZStack {
+            VStack(spacing: 4) {
+                Text(model.title)
+                    .font(.system(.largeTitle, design: .serif).weight(.medium))
+                    .tracking(-0.4)
+                Text(model.subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(palette.heroSubtleInk)
+            }
+            .foregroundStyle(palette.heroInk)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+            .background {
+                EllipticalGradient(
+                    stops: [
+                        .init(color: palette.heroTop.opacity(contrast == .increased ? 0.90 : 0.72), location: 0.0),
+                        .init(color: palette.heroTop.opacity(contrast == .increased ? 0.65 : 0.42), location: 0.50),
+                        .init(color: palette.heroTop.opacity(0.0), location: 1.0)
+                    ],
+                    center: .center,
+                    startRadiusFraction: 0.0,
+                    endRadiusFraction: 0.50
+                )
+                .padding(.horizontal, -44)
+                .padding(.vertical, -28)
+                .allowsHitTesting(false)
+            }
+            .padding(.bottom, liftTitle ? 18 : 0)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            .frame(maxWidth: .infinity, minHeight: artHeight)
+            .background {
                 SceneHeroArtwork(
                     scene: model.preferences.scene,
                     controls: model.preferences.activeControls,
                     playing: model.playing,
                     telemetryProvider: { model.visualTelemetry() }
                 )
-
-                VStack(spacing: 4) {
-                    Text(model.title)
-                        .font(.system(.largeTitle, design: .serif).weight(.medium))
-                        .tracking(-0.4)
-                    Text(model.subtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(palette.heroSubtleInk)
-                }
-                .foregroundStyle(palette.heroInk)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 10)
-                .padding(.bottom, liftTitle ? 18 : 0)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
             }
-            .frame(minHeight: artHeight, maxHeight: textSize.isAccessibilitySize ? .infinity : artHeight)
             .clipped()
 
             ViewThatFits(in: .horizontal) {
@@ -128,7 +142,6 @@ struct ContentView: View {
                     AirPlayRouteButton(tint: surface.secondaryInk, activeTint: palette.accent)
                         .frame(width: 44, height: 44)
                         .background(surface.selectedRow, in: Circle())
-                        .accessibilityLabel("AirPlay audio output")
                     #endif
                     Spacer(minLength: 8)
                     playbackStatus(alignment: .trailing)
@@ -140,7 +153,6 @@ struct ContentView: View {
                         AirPlayRouteButton(tint: surface.secondaryInk, activeTint: palette.accent)
                             .frame(width: 44, height: 44)
                             .background(surface.selectedRow, in: Circle())
-                            .accessibilityLabel("AirPlay audio output")
                         #endif
                     }
                     playbackStatus(alignment: .leading)
@@ -188,7 +200,7 @@ struct ContentView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(surface.ink)
             }
-            if model.highVolumeCushionActive {
+            if model.playing && model.highVolumeCushionActive {
                 Button { model.releaseVolumeCushion() } label: {
                     Text("Started softly · volume is high")
                         .font(.caption)
@@ -198,7 +210,8 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("Adjust volume with your device buttons, or tap to play at normal level.")
-            } else if model.preferences.timer > 0 {
+            }
+            if model.preferences.timer > 0 {
                 Text(model.countdown)
                     .font(.caption)
                     .monospacedDigit()
@@ -309,6 +322,7 @@ struct ContentView: View {
                         .foregroundStyle(surface.secondaryInk)
                 }
             }
+            .accessibilityHidden(true)
 
             TintedSlider(
                 value: value,
@@ -344,6 +358,8 @@ struct ContentView: View {
                 Text(compact ? compactTimerLabel(for: model.preferences.timer) : timerLabel(for: model.preferences.timer))
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(surface.ink)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(palette.accent)
@@ -354,7 +370,6 @@ struct ContentView: View {
             .background(surface.selectedRow, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(QuietPressStyle(scale: 0.98))
-        .fixedSize()
         .accessibilityLabel("Sleep timer")
         .accessibilityValue(timerLabel(for: model.preferences.timer))
     }
@@ -428,7 +443,7 @@ struct ContentView: View {
 
     private func sceneRow(_ scene: SoundScene) -> some View {
         let selected = model.preferences.scene == scene
-        let itemPalette = scene.palette(for: colorScheme)
+        let itemPalette = scene.palette(for: colorScheme, contrast: contrast)
         return Button {
             model.preferences.scene = scene
         } label: {
@@ -467,7 +482,7 @@ struct ContentView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(QuietPressStyle(scale: 1.0, hoverColor: surface.selectedRow.opacity(0.55)))
-        .accessibilityLabel("\(scene.name), \(scene.detail)")
+        .accessibilityLabel(Text(verbatim: "\(scene.name), \(scene.detail)"))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -494,6 +509,8 @@ private struct TintedSlider: View {
     let hint: String
     var detents: [Double] = []
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var dragging = false
     @State private var activeDetentIndex: Int?
 
@@ -540,13 +557,16 @@ private struct TintedSlider: View {
                     .fill(Color.white)
                     .overlay(
                         Circle()
-                            .stroke(accent.opacity(dragging ? 0.85 : 0.35), lineWidth: dragging ? 2 : 1)
+                            .stroke(
+                                accent.opacity(dragging ? 0.95 : (contrast == .increased ? 0.95 : 0.75)),
+                                lineWidth: dragging || contrast == .increased ? 2 : 1.5
+                            )
                     )
                     .shadow(color: Color.black.opacity(0.16), radius: dragging ? 3 : 2, y: 1)
                     .frame(width: thumbDiameter, height: thumbDiameter)
-                    .scaleEffect(dragging ? 1.08 : 1.0)
+                    .scaleEffect((!reduceMotion && dragging) ? 1.08 : 1.0)
                     .offset(x: knobCenterX - thumbDiameter * 0.5)
-                    .animation(.easeOut(duration: 0.12), value: dragging)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: dragging)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
@@ -591,14 +611,15 @@ private struct QuietPressStyle: ButtonStyle {
     let scale: CGFloat
     var hoverColor: Color = .clear
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(hovering ? hoverColor : Color.clear)
             .opacity(configuration.isPressed ? 0.84 : 1.0)
-            .scaleEffect(configuration.isPressed ? scale : 1.0)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .scaleEffect((!reduceMotion && configuration.isPressed) ? scale : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
             .onHover { hovering = $0 }
     }
 }

@@ -213,7 +213,8 @@ import NoiseDSP
                     for _ in 0..<Int(rate * 4 / 1024) {
                         let buffer = try model.renderOffline()
                         for (a, b) in zip(prior, model.spatialDisplay.positions) {
-                            try require(distance(a, b) < 0.2, "Bounded smooth repositioning")
+                            // At 44.1 kHz (dt=23.2 ms, tau=0.35 s), a 3.32 m chord steps ~0.213 m smoothly.
+                            try require(distance(a, b) < 0.25, "Bounded smooth repositioning")
                         }
                         prior = model.spatialDisplay.positions
                         for channel in 0..<2 {

@@ -25,7 +25,7 @@ import Vision
             ("1024-canopy-ipad-landscape", 1024.0, 768.0, false, false, .canopy, 0, true),
             ("1024-drift-ipad-landscape", 1024.0, 768.0, false, true, .drift, 30, true),
             ("1024-train-ipad-landscape", 1024.0, 768.0, false, true, .train, 0, true),
-            ("393-rain-large", 393.0, 2200.0, true, false, .rain, 30, true)
+            ("393-rain-large", 393.0, 1180.0, true, false, .rain, 30, true)
         ]
 
         for item in cases {

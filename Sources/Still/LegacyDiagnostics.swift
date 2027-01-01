@@ -197,7 +197,7 @@ extension AudioModel {
                 $0.motion.position(base: $0.position, time: sceneMotionTime)
             })
         }
-        if audioEngine.engine != nil && productPlayback && emitters.count > audioEngine.spatialDSPs.count && !offlineRendering {
+        if audioEngine.engine != nil && productPlayback && emitters.count > audioEngine.spatialNodes.count && !offlineRendering {
             rebuildIfNeeded()
         } else {
             send()
@@ -216,7 +216,7 @@ extension AudioModel {
         playing = true
         send()
         try audioEngine.engine?.start()
-        spatialRenderingActive = !audioEngine.spatialDSPs.isEmpty
+        spatialRenderingActive = !audioEngine.spatialNodes.isEmpty
     }
 
     func renderOffline() throws -> AVAudioPCMBuffer {

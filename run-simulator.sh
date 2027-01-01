@@ -2,11 +2,15 @@
 # No Apple ID or signing is required for a simulator build.
 set -euo pipefail
 cd "$(dirname "$0")"
-python3 generate_project.py
+if [ ! -f Still.xcodeproj/project.pbxproj ]; then
+    python3 generate_project.py
+fi
 mkdir -p build/simulator
 xcodebuild -project Still.xcodeproj -scheme Still -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/simulator CODE_SIGNING_ALLOWED=NO build \
+    -derivedDataPath build/simulator \
+    CODE_SIGNING_ALLOWED=NO CODE_SIGN_ENTITLEMENTS="" STILL_APP_BUNDLE_IDENTIFIER=local.still.noise \
+    build \
     > build/simulator/build.log 2>&1 || { tail -80 build/simulator/build.log; exit 1; }
 echo 'iPhone simulator build succeeded.'
 if [ "${1:-}" = '--build-only' ]; then exit 0; fi

@@ -95,7 +95,7 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
         case .undertow: String(localized: "Undertow")
         case .rain: String(localized: "Rain")
         case .steam: String(localized: "Steam")
-        case .drift: String(localized: "Drift")
+        case .drift: String(localized: "scene.drift.name", defaultValue: "Drift")
         case .train: String(localized: "Train")
         }
     }
@@ -139,7 +139,7 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
             )
         case .cabin:
             ControlDescriptor(
-                label: String(localized: "Downpour"),
+                label: String(localized: "slider.cabin.downpour.label", defaultValue: "Downpour"),
                 lowLabel: String(localized: "Mist"),
                 highLabel: String(localized: "Heavy"),
                 accessibilityHint: String(localized: "Sweeps from faint misty drizzle to a steady continuous roof downpour.")
@@ -162,7 +162,7 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
             ControlDescriptor(
                 label: String(localized: "Intensity"),
                 lowLabel: String(localized: "Drizzle"),
-                highLabel: String(localized: "Downpour"),
+                highLabel: String(localized: "slider.rain.intensity.high", defaultValue: "Downpour"),
                 accessibilityHint: String(localized: "Adjusts rainfall density from a soft drizzle to a lush shower.")
             )
         case .steam:
@@ -193,8 +193,8 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .veil:
             ControlDescriptor(
-                label: String(localized: "Drift"),
-                lowLabel: String(localized: "Still"),
+                label: String(localized: "slider.veil.drift.label", defaultValue: "Drift"),
+                lowLabel: String(localized: "slider.veil.drift.low", defaultValue: "Still"),
                 highLabel: String(localized: "Swirl"),
                 accessibilityHint: String(localized: "Controls how freely the frequency layers glide around and over you.")
             )
@@ -235,7 +235,7 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
             )
         case .drift:
             ControlDescriptor(
-                label: String(localized: "Cabin"),
+                label: String(localized: "slider.drift.cabin.label", defaultValue: "Cabin"),
                 lowLabel: String(localized: "Cozy"),
                 highLabel: String(localized: "Open"),
                 accessibilityHint: String(localized: "Expands the interior space and soft overhead airflow.")
@@ -328,6 +328,14 @@ struct ScenePreferences: Codable, Equatable {
     static let key = "still.scenes.v2"
     static let legacySceneKey = "still.scenes.v1"
     static let timers = ProductPreferences.timers
+
+    // Never snaps positive durations to 0 ("Keep playing") and never overflows on extreme Int values.
+    static func nearestTimer(for minutes: Int) -> Int {
+        guard minutes > 0 else { return 0 }
+        let clamped = min(480, max(1, minutes))
+        let positiveTimers = timers.filter { $0 > 0 }
+        return positiveTimers.min { abs($0 - clamped) < abs($1 - clamped) } ?? 15
+    }
 
     var scene: SoundScene = .veil
     var controlsByScene: [String: SceneControls] = [:]
@@ -472,7 +480,7 @@ enum EmitterMotion: Equatable {
                 z: Float(y * s + z * c)
             )
         case let .wander(periodSeconds, amplitude, phaseOffset):
-            guard periodSeconds.isFinite, periodSeconds > 1e-6, amplitude.isFinite else { return base }
+            guard periodSeconds.isFinite, abs(periodSeconds) > 1e-6, amplitude.isFinite else { return base }
             let phase = 2 * .pi * time / periodSeconds + phaseOffset
             return AVAudio3DPoint(
                 x: base.x + Float(amplitude * sin(phase)),
@@ -480,7 +488,7 @@ enum EmitterMotion: Equatable {
                 z: base.z + Float(amplitude * cos(phase * 0.89))
             )
         case let .breathe(periodSeconds, radiusDelta, phaseOffset):
-            guard periodSeconds.isFinite, periodSeconds > 1e-6, radiusDelta.isFinite else { return base }
+            guard periodSeconds.isFinite, abs(periodSeconds) > 1e-6, radiusDelta.isFinite else { return base }
             let x = Double(base.x), y = Double(base.y), z = Double(base.z)
             let r = sqrt(x * x + y * y + z * z)
             guard r > 1e-6 else { return base }

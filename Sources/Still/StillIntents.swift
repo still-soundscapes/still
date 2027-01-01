@@ -13,7 +13,10 @@ enum SoundSceneAppEnum: String, AppEnum {
         .undertow: DisplayRepresentation(title: "Undertow", subtitle: "Ocean swells & mist"),
         .rain: DisplayRepresentation(title: "Rain", subtitle: "Gentle outdoor rainfall"),
         .steam: DisplayRepresentation(title: "Steam", subtitle: "Warm radiator & vapor"),
-        .drift: DisplayRepresentation(title: "Drift", subtitle: "Quiet nocturnal cabin hum"),
+        .drift: DisplayRepresentation(
+            title: LocalizedStringResource("scene.drift.name", defaultValue: "Drift"),
+            subtitle: "Quiet nocturnal cabin hum"
+        ),
         .train: DisplayRepresentation(title: "Train", subtitle: "Steady rail & coach rhythm")
     ]
 
@@ -31,6 +34,34 @@ enum SoundSceneAppEnum: String, AppEnum {
     }
 }
 
+enum SleepTimerAppEnum: String, AppEnum {
+    case keepPlaying, minutes15, minutes30, hour1, hours2, hours4, hours8
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Sleep Timer"
+
+    static var caseDisplayRepresentations: [SleepTimerAppEnum: DisplayRepresentation] = [
+        .keepPlaying: DisplayRepresentation(title: "Keep playing"),
+        .minutes15: DisplayRepresentation(title: "15 minutes"),
+        .minutes30: DisplayRepresentation(title: "30 minutes"),
+        .hour1: DisplayRepresentation(title: "1 hour"),
+        .hours2: DisplayRepresentation(title: "2 hours"),
+        .hours4: DisplayRepresentation(title: "4 hours"),
+        .hours8: DisplayRepresentation(title: "8 hours")
+    ]
+
+    var minutes: Int {
+        switch self {
+        case .keepPlaying: 0
+        case .minutes15: 15
+        case .minutes30: 30
+        case .hour1: 60
+        case .hours2: 120
+        case .hours4: 240
+        case .hours8: 480
+        }
+    }
+}
+
 struct PlaySoundscapeIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Play Soundscape"
     static var description = IntentDescription(
@@ -41,11 +72,8 @@ struct PlaySoundscapeIntent: AudioPlaybackIntent {
     @Parameter(title: "Soundscape")
     var soundscape: SoundSceneAppEnum
 
-    @Parameter(
-        title: "Sleep Timer (Minutes)",
-        description: "0 keeps playing; supported values: 0, 15, 30, 60, 120, 240, 480."
-    )
-    var timerMinutes: Int?
+    @Parameter(title: "Sleep Timer")
+    var sleepTimer: SleepTimerAppEnum?
 
     @Parameter(
         title: "Head Tracking",
@@ -55,7 +83,7 @@ struct PlaySoundscapeIntent: AudioPlaybackIntent {
 
     static var parameterSummary: some ParameterSummary {
         Summary("Play \(\.$soundscape) in Still") {
-            \.$timerMinutes
+            \.$sleepTimer
             \.$headTracking
         }
     }
@@ -63,15 +91,14 @@ struct PlaySoundscapeIntent: AudioPlaybackIntent {
     @MainActor func perform() async throws -> some IntentResult {
         let model = AudioModel.shared
         model.preferences.scene = soundscape.soundScene
-        if let minutes = timerMinutes {
-            let closest = ScenePreferences.timers.min { abs($0 - minutes) < abs($1 - minutes) } ?? 0
-            model.setTimer(closest)
+        if let sleepTimer {
+            model.setTimer(sleepTimer.minutes)
         }
         if let headTracking {
             model.preferences.headTracking = headTracking
         }
-        if !model.playing {
-            model.play()
+        if !model.playing && !model.play() {
+            throw StillIntentError.audioStartFailed
         }
         return .result()
     }
@@ -84,8 +111,8 @@ struct PlayStillIntent: AudioPlaybackIntent {
 
     @MainActor func perform() async throws -> some IntentResult {
         let model = AudioModel.shared
-        if !model.playing {
-            model.play()
+        if !model.playing && !model.play() {
+            throw StillIntentError.audioStartFailed
         }
         return .result()
     }
@@ -104,19 +131,18 @@ struct PauseStillIntent: AudioPlaybackIntent {
 
 struct SetSleepTimerIntent: AppIntent {
     static var title: LocalizedStringResource = "Set Still Sleep Timer"
-    static var description = IntentDescription("Set the gentle-fade sleep timer in Still (0 keeps playing).")
+    static var description = IntentDescription("Set the gentle-fade sleep timer in Still.")
     static var openAppWhenRun: Bool = false
 
-    @Parameter(title: "Minutes", default: 30)
-    var minutes: Int
+    @Parameter(title: "Sleep Timer", default: .minutes30)
+    var sleepTimer: SleepTimerAppEnum
 
     static var parameterSummary: some ParameterSummary {
-        Summary("Set Still sleep timer to \(\.$minutes) minutes")
+        Summary("Set Still sleep timer to \(\.$sleepTimer)")
     }
 
     @MainActor func perform() async throws -> some IntentResult {
-        let closest = ScenePreferences.timers.min { abs($0 - minutes) < abs($1 - minutes) } ?? 0
-        AudioModel.shared.setTimer(closest)
+        AudioModel.shared.setTimer(sleepTimer.minutes)
         return .result()
     }
 }

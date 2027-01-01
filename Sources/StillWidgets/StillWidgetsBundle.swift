@@ -21,10 +21,14 @@ struct StillControlToggle: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind) {
             ControlWidgetButton(action: ToggleStillIntent()) {
-                Label("Still", systemImage: "aqi.medium")
+                Label {
+                    Text(verbatim: "Still")
+                } icon: {
+                    Image(systemName: "aqi.medium")
+                }
             }
         }
-        .displayName("Still")
+        .displayName(LocalizedStringResource("widget.displayName", defaultValue: "Still"))
         .description("Play or pause your active 3D soundscape.")
     }
 }

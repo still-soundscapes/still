@@ -124,6 +124,36 @@ class SigningTests(unittest.TestCase):
                     self.assertNotIn('Sources/SDT/include', settings['HEADER_SEARCH_PATHS'])
                     self.assertNotIn('SDT_ERROR', settings.get('GCC_PREPROCESSOR_DEFINITIONS', ''))
                     self.assertEqual('STILL_SPATIAL_CAPABILITIES' in settings.get('SWIFT_ACTIVE_COMPILATION_CONDITIONS', ''), bool(options))
+                debug_settings = project['objects'][configs[0]]['buildSettings']
+                release_settings = project['objects'][configs[1]]['buildSettings']
+                self.assertIn('DEBUG', debug_settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS'])
+                self.assertNotIn('DEBUG', release_settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS'])
+
+    def test_generator_bundle_team_and_build_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            shutil.copy(ROOT / 'generate_project.py', folder)
+            shutil.copy(ROOT / 'macOS-Info.plist', folder)
+            (folder / 'Sources/StillWidgets').mkdir(parents=True)
+            (folder / 'Sources/App.swift').write_text('import Foundation\n')
+            (folder / 'Sources/StillWidgets/W.swift').write_text('import Foundation\n')
+            (folder / 'AppShortcuts.xcstrings').write_text('{}')
+            subprocess.run([
+                sys.executable, str(folder / 'generate_project.py'),
+                '--spatial-capabilities', '--bundle-id', 'com.example.still',
+                '--team-id', 'TEAM123456', '--build-number', '42',
+            ], check=True, capture_output=True)
+            result = subprocess.run(['plutil', '-convert', 'json', '-o', '-', str(folder / 'Still.xcodeproj/project.pbxproj')],
+                                    check=True, capture_output=True)
+            project = json.loads(result.stdout)
+            files = [o for o in project['objects'].values() if o['isa'] == 'PBXFileReference']
+            self.assertTrue(any(o.get('path') == 'AppShortcuts.xcstrings' for o in files))
+            for obj in project['objects'].values():
+                if obj['isa'] == 'XCBuildConfiguration' and 'PRODUCT_NAME' in obj['buildSettings']:
+                    self.assertEqual(obj['buildSettings']['DEVELOPMENT_TEAM'], 'TEAM123456')
+                    self.assertEqual(obj['buildSettings']['CURRENT_PROJECT_VERSION'], '42')
+                elif obj['isa'] == 'XCBuildConfiguration' and 'STILL_APP_BUNDLE_IDENTIFIER' in obj['buildSettings']:
+                    self.assertEqual(obj['buildSettings']['STILL_APP_BUNDLE_IDENTIFIER'], 'com.example.still')
 
     def test_identity_requires_exact_valid_certificate_from_profile(self):
         m = checker(); p = profile()

@@ -41,7 +41,7 @@ struct AppSurface {
                 canvas: Color(red: 0.08, green: 0.09, blue: 0.11),
                 card: Color(red: 0.13, green: 0.14, blue: 0.17),
                 selectedRow: Color(red: 0.19, green: 0.21, blue: 0.25),
-                sliderTrack: Color.white.opacity(high ? 0.24 : 0.14),
+                sliderTrack: Color.white.opacity(high ? 0.50 : 0.36),
                 divider: Color.white.opacity(high ? 0.24 : 0.10),
                 ink: Color(red: 0.96, green: 0.95, blue: 0.93),
                 secondaryInk: high ? Color(red: 0.80, green: 0.81, blue: 0.84) : Color(red: 0.69, green: 0.70, blue: 0.73)
@@ -51,7 +51,7 @@ struct AppSurface {
             canvas: Color(red: 0.96, green: 0.95, blue: 0.92),
             card: Color(red: 0.99, green: 0.985, blue: 0.97),
             selectedRow: Color(red: 0.94, green: 0.92, blue: 0.88),
-            sliderTrack: Color(red: 0.84, green: 0.82, blue: 0.78).opacity(high ? 1.0 : 0.85),
+            sliderTrack: high ? Color(red: 0.45, green: 0.43, blue: 0.40) : Color(red: 0.58, green: 0.56, blue: 0.52),
             divider: high ? Color(red: 0.62, green: 0.61, blue: 0.58) : Color(red: 0.84, green: 0.83, blue: 0.79),
             ink: Color(red: 0.14, green: 0.16, blue: 0.15),
             secondaryInk: high ? Color(red: 0.28, green: 0.30, blue: 0.28) : Color(red: 0.38, green: 0.40, blue: 0.37)
@@ -60,12 +60,13 @@ struct AppSurface {
 }
 
 extension SoundScene {
-    func palette(for scheme: ColorScheme) -> ScenePalette {
+    func palette(for scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> ScenePalette {
         let dark = scheme == .dark
         let buttonInk = dark ? Color(red: 0.08, green: 0.09, blue: 0.11) : Color.white
+        let base: ScenePalette
         switch self {
         case .veil:
-            return ScenePalette(
+            base = ScenePalette(
                 accent: dark ? Color(red: 0.56, green: 0.64, blue: 0.88) : Color(red: 0.31, green: 0.38, blue: 0.60),
                 accentInk: buttonInk,
                 badgeBackground: dark ? Color(red: 0.22, green: 0.26, blue: 0.40) : Color(red: 0.88, green: 0.90, blue: 0.96),
@@ -76,11 +77,11 @@ extension SoundScene {
                 layer3: dark ? Color(red: 0.78, green: 0.83, blue: 0.96) : Color(red: 0.96, green: 0.97, blue: 1.00),
                 highlight: Color.white,
                 heroInk: dark ? Color(red: 0.94, green: 0.95, blue: 0.99) : Color(red: 0.13, green: 0.16, blue: 0.27),
-                heroSubtleInk: dark ? Color(red: 0.76, green: 0.80, blue: 0.92) : Color(red: 0.24, green: 0.29, blue: 0.44)
+                heroSubtleInk: dark ? Color(red: 0.82, green: 0.85, blue: 0.95) : Color(red: 0.16, green: 0.20, blue: 0.33)
             )
 
         case .cabin:
-            return ScenePalette(
+            base = ScenePalette(
                 accent: dark ? Color(red: 0.78, green: 0.58, blue: 0.42) : Color(red: 0.54, green: 0.36, blue: 0.23),
                 accentInk: buttonInk,
                 badgeBackground: dark ? Color(red: 0.30, green: 0.23, blue: 0.18) : Color(red: 0.94, green: 0.89, blue: 0.84),
@@ -91,11 +92,11 @@ extension SoundScene {
                 layer3: dark ? Color(red: 0.65, green: 0.74, blue: 0.82) : Color(red: 0.36, green: 0.45, blue: 0.53),
                 highlight: dark ? Color(red: 0.96, green: 0.80, blue: 0.58) : Color(red: 0.99, green: 0.93, blue: 0.84),
                 heroInk: dark ? Color(red: 0.96, green: 0.93, blue: 0.89) : Color(red: 0.18, green: 0.15, blue: 0.13),
-                heroSubtleInk: dark ? Color(red: 0.80, green: 0.76, blue: 0.72) : Color(red: 0.32, green: 0.27, blue: 0.23)
+                heroSubtleInk: dark ? Color(red: 0.86, green: 0.82, blue: 0.77) : Color(red: 0.21, green: 0.17, blue: 0.14)
             )
 
         case .canopy:
-            return ScenePalette(
+            base = ScenePalette(
                 accent: dark ? Color(red: 0.48, green: 0.72, blue: 0.55) : Color(red: 0.23, green: 0.45, blue: 0.31),
                 accentInk: buttonInk,
                 badgeBackground: dark ? Color(red: 0.17, green: 0.27, blue: 0.20) : Color(red: 0.87, green: 0.93, blue: 0.88),
@@ -106,11 +107,11 @@ extension SoundScene {
                 layer3: dark ? Color(red: 0.62, green: 0.80, blue: 0.66) : Color(red: 0.94, green: 0.97, blue: 0.93),
                 highlight: Color(red: 0.92, green: 0.98, blue: 0.92),
                 heroInk: dark ? Color(red: 0.93, green: 0.97, blue: 0.93) : Color(red: 0.12, green: 0.21, blue: 0.15),
-                heroSubtleInk: dark ? Color(red: 0.74, green: 0.84, blue: 0.76) : Color(red: 0.22, green: 0.35, blue: 0.26)
+                heroSubtleInk: dark ? Color(red: 0.80, green: 0.89, blue: 0.82) : Color(red: 0.13, green: 0.25, blue: 0.17)
             )
 
         case .undertow:
-            return ScenePalette(
+            base = ScenePalette(
                 accent: dark ? Color(red: 0.44, green: 0.72, blue: 0.78) : Color(red: 0.18, green: 0.45, blue: 0.53),
                 accentInk: buttonInk,
                 badgeBackground: dark ? Color(red: 0.15, green: 0.26, blue: 0.30) : Color(red: 0.86, green: 0.92, blue: 0.94),
@@ -121,11 +122,11 @@ extension SoundScene {
                 layer3: dark ? Color(red: 0.68, green: 0.85, blue: 0.90) : Color(red: 0.93, green: 0.97, blue: 0.98),
                 highlight: Color(red: 0.94, green: 0.99, blue: 1.0),
                 heroInk: dark ? Color(red: 0.92, green: 0.97, blue: 0.98) : Color(red: 0.10, green: 0.21, blue: 0.26),
-                heroSubtleInk: dark ? Color(red: 0.72, green: 0.84, blue: 0.88) : Color(red: 0.20, green: 0.35, blue: 0.42)
+                heroSubtleInk: dark ? Color(red: 0.79, green: 0.89, blue: 0.92) : Color(red: 0.11, green: 0.24, blue: 0.30)
             )
 
         case .rain:
-            return ScenePalette(
+            base = ScenePalette(
                 accent: dark ? Color(red: 0.52, green: 0.69, blue: 0.76) : Color(red: 0.23, green: 0.42, blue: 0.50),
                 accentInk: buttonInk,
                 badgeBackground: dark ? Color(red: 0.16, green: 0.24, blue: 0.29) : Color(red: 0.86, green: 0.91, blue: 0.93),
@@ -136,11 +137,11 @@ extension SoundScene {
                 layer3: dark ? Color(red: 0.72, green: 0.84, blue: 0.89) : Color(red: 0.92, green: 0.96, blue: 0.98),
                 highlight: Color(red: 0.95, green: 0.99, blue: 1.00),
                 heroInk: dark ? Color(red: 0.93, green: 0.96, blue: 0.98) : Color(red: 0.11, green: 0.20, blue: 0.24),
-                heroSubtleInk: dark ? Color(red: 0.73, green: 0.82, blue: 0.86) : Color(red: 0.22, green: 0.34, blue: 0.39)
+                heroSubtleInk: dark ? Color(red: 0.80, green: 0.88, blue: 0.91) : Color(red: 0.12, green: 0.23, blue: 0.28)
             )
 
         case .steam:
-            return ScenePalette(
+            base = ScenePalette(
                 accent: dark ? Color(red: 0.80, green: 0.68, blue: 0.56) : Color(red: 0.52, green: 0.40, blue: 0.31),
                 accentInk: buttonInk,
                 badgeBackground: dark ? Color(red: 0.28, green: 0.24, blue: 0.21) : Color(red: 0.93, green: 0.90, blue: 0.87),
@@ -151,11 +152,11 @@ extension SoundScene {
                 layer3: dark ? Color(red: 0.86, green: 0.83, blue: 0.80) : Color(red: 0.98, green: 0.97, blue: 0.95),
                 highlight: Color(red: 1.0, green: 0.97, blue: 0.93),
                 heroInk: dark ? Color(red: 0.96, green: 0.94, blue: 0.91) : Color(red: 0.19, green: 0.16, blue: 0.14),
-                heroSubtleInk: dark ? Color(red: 0.80, green: 0.76, blue: 0.72) : Color(red: 0.35, green: 0.30, blue: 0.26)
+                heroSubtleInk: dark ? Color(red: 0.86, green: 0.82, blue: 0.78) : Color(red: 0.21, green: 0.18, blue: 0.15)
             )
 
         case .drift:
-            return ScenePalette(
+            base = ScenePalette(
                 accent: dark ? Color(red: 0.67, green: 0.60, blue: 0.84) : Color(red: 0.39, green: 0.33, blue: 0.56),
                 accentInk: buttonInk,
                 badgeBackground: dark ? Color(red: 0.23, green: 0.20, blue: 0.33) : Color(red: 0.90, green: 0.88, blue: 0.95),
@@ -166,11 +167,11 @@ extension SoundScene {
                 layer3: dark ? Color(red: 0.80, green: 0.76, blue: 0.93) : Color(red: 0.96, green: 0.95, blue: 0.99),
                 highlight: Color(red: 0.98, green: 0.94, blue: 1.0),
                 heroInk: dark ? Color(red: 0.95, green: 0.94, blue: 0.99) : Color(red: 0.16, green: 0.14, blue: 0.25),
-                heroSubtleInk: dark ? Color(red: 0.78, green: 0.75, blue: 0.89) : Color(red: 0.29, green: 0.26, blue: 0.41)
+                heroSubtleInk: dark ? Color(red: 0.84, green: 0.81, blue: 0.93) : Color(red: 0.19, green: 0.16, blue: 0.30)
             )
 
         case .train:
-            return ScenePalette(
+            base = ScenePalette(
                 accent: dark ? Color(red: 0.76, green: 0.61, blue: 0.48) : Color(red: 0.47, green: 0.35, blue: 0.27),
                 accentInk: buttonInk,
                 badgeBackground: dark ? Color(red: 0.26, green: 0.22, blue: 0.19) : Color(red: 0.92, green: 0.89, blue: 0.86),
@@ -181,9 +182,23 @@ extension SoundScene {
                 layer3: dark ? Color(red: 0.84, green: 0.77, blue: 0.69) : Color(red: 0.96, green: 0.94, blue: 0.91),
                 highlight: Color(red: 0.99, green: 0.91, blue: 0.78),
                 heroInk: dark ? Color(red: 0.96, green: 0.94, blue: 0.91) : Color(red: 0.17, green: 0.15, blue: 0.14),
-                heroSubtleInk: dark ? Color(red: 0.79, green: 0.76, blue: 0.73) : Color(red: 0.32, green: 0.29, blue: 0.27)
+                heroSubtleInk: dark ? Color(red: 0.85, green: 0.82, blue: 0.79) : Color(red: 0.19, green: 0.17, blue: 0.15)
             )
         }
+        guard contrast == .increased else { return base }
+        return ScenePalette(
+            accent: base.accent,
+            accentInk: base.accentInk,
+            badgeBackground: base.badgeBackground,
+            heroTop: base.heroTop,
+            heroBottom: base.heroBottom,
+            layer1: base.layer1,
+            layer2: base.layer2,
+            layer3: base.layer3,
+            highlight: base.highlight,
+            heroInk: base.heroInk,
+            heroSubtleInk: base.heroInk
+        )
     }
 }
 
@@ -215,6 +230,7 @@ struct SceneHeroArtwork: View {
     var telemetryProvider: () -> NoiseVisualTelemetry = { NoiseVisualTelemetry() }
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var clock = PhaseIntegrator()
@@ -257,7 +273,7 @@ struct SceneHeroArtwork: View {
     }
 
     private func canvas(phase: TimeInterval, telemetry: NoiseVisualTelemetry) -> some View {
-        let palette = scene.palette(for: colorScheme)
+        let palette = scene.palette(for: colorScheme, contrast: contrast)
         let c = controls.clamped
         return Canvas { context, size in
             context.fill(
@@ -816,7 +832,7 @@ struct SceneHeroArtwork: View {
                 Text(scene.name)
                     .font(.system(size: 58, weight: .medium, design: .serif))
                     .tracking(-0.8)
-                Text("still")
+                Text(verbatim: "still")
                     .font(.system(size: 22, weight: .regular, design: .serif))
                     .foregroundStyle(palette.heroSubtleInk)
             }

@@ -415,6 +415,162 @@ import NoiseDSP
         print("PASS countdown h:mm:ss formatting and lenient ScenePreferences decode")
     }
 
+    // Regression: explicit setTimer(30) when already at 30 resets partial countdown to full 1800s.
+    @MainActor static func testExplicitSameDurationTimerResets() throws {
+        let model = makeOfflineModel(timer: 30)
+        defer { model.tearDown() }
+        model.play()
+        for _ in 0..<938 { _ = try model.renderOffline() } // ~20s elapsed
+        model.pause(immediate: true)
+        try require(model.remaining < 1790.0 && model.remaining > 1770.0,
+                    "Expected ~1780s remaining before reset, got \(model.remaining)")
+        model.setTimer(30)
+        try require(abs(model.remaining - 1800.0) < 0.5,
+                    "Explicit setTimer(30) must reset countdown to 1800s, got \(model.remaining)")
+        print("PASS explicit setTimer with unchanged duration resets leftover countdown")
+    }
+
+    // Regression: resetMedia() preserves active sleep timer countdown across media services reset.
+    @MainActor static func testResetMediaPreservesTimer() throws {
+        let model = makeOfflineModel(timer: 1)
+        defer { model.tearDown() }
+        model.play()
+        for _ in 0..<1875 { _ = try model.renderOffline() } // ~40s elapsed -> ~20s left
+        model.triggerResetMediaForTesting()
+        try require(!model.playing && model.activeError == .mediaReset, "resetMedia pauses with .mediaReset")
+        try require(model.remaining > 18.0 && model.remaining < 22.0,
+                    "resetMedia must preserve ~20s remaining, got \(model.remaining)")
+        try require(model.play(), "Replay after resetMedia must succeed")
+        for _ in 0..<1100 { _ = try model.renderOffline() } // ~23.5s -> past remaining ~20s
+        let end = try model.renderOffline()
+        var energy = 0.0
+        for ch in 0..<2 {
+            for f in 0..<Int(end.frameLength) {
+                let s = Double(end.floatChannelData![ch][f])
+                energy += s * s
+            }
+        }
+        try require(energy < 1e-8, "Timer must finish after preserved ~20s, not restart full 60s (energy=\(energy))")
+        print("PASS resetMedia preserves remaining sleep timer countdown")
+    }
+
+    // Regression: interruption after expiry or followed by explicit Pause never auto-resumes.
+    @MainActor static func testInterruptionRecoveryGuards() throws {
+        // Case A: interruption began after DSP expiry (before poll) -> shouldResume must stay paused.
+        do {
+            let model = makeOfflineModel(timer: 1)
+            defer { model.tearDown() }
+            model.play()
+            for _ in 0..<2880 { _ = try model.renderOffline() } // past 60s expiry
+            model.handleInterruptionForTesting(began: true)
+            model.handleInterruptionForTesting(began: false, shouldResume: true)
+            try require(!model.playing && model.remaining == 0,
+                        "Interruption after expiry must NOT auto-resume or restart timer")
+        }
+        // Case B: explicit pause during interruption clears resumeAfterInterruption.
+        do {
+            let model = makeOfflineModel(timer: 15)
+            defer { model.tearDown() }
+            model.play()
+            model.handleInterruptionForTesting(began: true)
+            try require(!model.playing, "Interruption began pauses playback")
+            model.pause(immediate: true)
+            model.handleInterruptionForTesting(began: false, shouldResume: true)
+            try require(!model.playing, "Explicit pause during interruption must cancel auto-resume")
+        }
+        // Case C: normal interruption during active playback auto-resumes when shouldResume=true.
+        do {
+            let model = makeOfflineModel(timer: 15)
+            defer { model.tearDown() }
+            model.play()
+            model.handleInterruptionForTesting(began: true)
+            model.handleInterruptionForTesting(began: false, shouldResume: true)
+            try require(model.playing, "Active uninterrupted playback should resume when shouldResume=true")
+        }
+        // Case D: reversed notification order (interruption ended arrives BEFORE route-change notification)
+        // must NOT auto-resume on built-in speaker; explicit Play afterward succeeds on speaker.
+        do {
+            let model = makeOfflineModel(timer: 15)
+            defer { model.tearDown() }
+            var reportedLoss = false
+            model.testRouteQueryOverride = {
+                ("Headphones", false, false)
+            }
+            try require(model.play(), "Initial headphone play succeeds")
+            model.handleInterruptionForTesting(began: true)
+            model.testRouteQueryOverride = {
+                let first = !reportedLoss
+                reportedLoss = true
+                return ("Speaker", first, true)
+            }
+            model.handleInterruptionForTesting(began: false, shouldResume: true)
+            try require(!model.playing, "Auto-resume must abort when private route was lost")
+            try require(model.activeError == nil, "Route-loss abort must not surface start error")
+            try require(model.isBuiltInSpeaker, "Route state must reflect built-in speaker")
+            try require(model.play(), "Explicit Play on speaker must still succeed")
+            try require(model.playing, "Explicit Play resumes on speaker")
+        }
+        print("PASS interruption recovery guards (expired timer, explicit pause, normal resume, route-loss order)")
+    }
+
+    // Regression: smooth pause preserves high-volume cushion so gain never surges before fading out,
+    // even if system volume crosses the threshold during the fade.
+    @MainActor static func testPausePreservesVolumeCushion() throws {
+        let model = makeOfflineModel(timer: 0, scene: .veil)
+        defer { model.tearDown() }
+        model.play()
+        model.setCushionTriggerVolumeForTesting(0.80)
+        model.setHighVolumeCushionForTesting(true)
+        model.send(updateNowPlaying: false)
+        for _ in 0..<60 { _ = try model.renderOffline() }
+        var settledRMS = 0.0
+        for _ in 0..<10 { settledRMS += rms(of: try model.renderOffline()) }
+        settledRMS /= 10.0
+
+        model.pause(immediate: false)
+        try require(model.highVolumeCushionActive, "Smooth pause must keep cushion active during fade-out")
+        model.handleSystemVolumeChangeForTesting(0.40)
+        model.handleSystemVolumeChangeForTesting(0.95)
+        model.releaseVolumeCushion()
+        try require(model.highVolumeCushionActive, "Volume changes and manual release must not drop cushion during pause fade")
+        var maxFadeRMS = 0.0
+        for _ in 0..<30 {
+            maxFadeRMS = max(maxFadeRMS, rms(of: try model.renderOffline()))
+        }
+        try require(maxFadeRMS <= settledRMS * 1.25,
+                    "Smooth pause surged above cushioned level (settled=\(settledRMS), maxFade=\(maxFadeRMS))")
+        print("PASS smooth pause preserves high-volume cushion without gain surge")
+    }
+
+    // Regression: iOS private-route loss helper & nearestTimer bounds.
+    @MainActor static func testRouteLossAndNearestTimer() throws {
+        let headphones = SpatialAudioEngine.OutputRouteDescriptor(portSignature: ["Headphones:hp1"], hasNonSpeakerOutput: true)
+        let airpods = SpatialAudioEngine.OutputRouteDescriptor(portSignature: ["BluetoothA2DP:ap1"], hasNonSpeakerOutput: true)
+        let speaker = SpatialAudioEngine.OutputRouteDescriptor(portSignature: ["Speaker:sp1"], hasNonSpeakerOutput: false)
+        let empty = SpatialAudioEngine.OutputRouteDescriptor(portSignature: [], hasNonSpeakerOutput: false)
+
+        try require(SpatialAudioEngine.didLosePrivateRoute(previous: headphones, current: speaker), "hp->speaker")
+        try require(SpatialAudioEngine.didLosePrivateRoute(previous: headphones, current: empty), "hp->empty")
+        try require(SpatialAudioEngine.didLosePrivateRoute(previous: headphones, current: airpods), "hp->airpods")
+        try require(!SpatialAudioEngine.didLosePrivateRoute(previous: speaker, current: headphones), "speaker->hp")
+        try require(!SpatialAudioEngine.didLosePrivateRoute(previous: headphones, current: headphones), "hp->hp")
+        try require(!SpatialAudioEngine.didLosePrivateRoute(previous: nil, current: speaker), "nil->speaker")
+
+        try require(ScenePreferences.nearestTimer(for: Int.min) == 0, "Int.min safe")
+        try require(ScenePreferences.nearestTimer(for: -5) == 0, "negative -> 0")
+        try require(ScenePreferences.nearestTimer(for: 0) == 0, "0 -> 0")
+        for m in [1, 5, 7, 15, 22] {
+            try require(ScenePreferences.nearestTimer(for: m) == 15, "\(m) must snap to 15, never 0")
+        }
+        try require(ScenePreferences.nearestTimer(for: 45) == 30 || ScenePreferences.nearestTimer(for: 45) == 60, "45 snaps to positive preset")
+        try require(ScenePreferences.nearestTimer(for: 9999) == 480, "9999 clamps to 480")
+        let model = makeOfflineModel(timer: 0)
+        defer { model.tearDown() }
+        model.setTimer(5)
+        try require(model.preferences.timer == 15, "setTimer(5) must use nearestTimer -> 15, never 0")
+        print("PASS route-loss detection and nearestTimer safety")
+    }
+
     @MainActor static func main() async throws {
         let defaults = UserDefaults.standard
         let saved = defaults.data(forKey: ScenePreferences.key)
@@ -438,6 +594,11 @@ import NoiseDSP
         try testL8LocalizedErrorsAndTitles()
         try await testL9AsyncArtworkAfterStart()
         try testNitsCountdownAndLenientPrefs()
+        try testExplicitSameDurationTimerResets()
+        try testResetMediaPreservesTimer()
+        try testInterruptionRecoveryGuards()
+        try testPausePreservesVolumeCushion()
+        try testRouteLossAndNearestTimer()
         print("PASS AudioLifecycle suite")
     }
 }
