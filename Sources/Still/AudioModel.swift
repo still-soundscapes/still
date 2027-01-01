@@ -63,12 +63,65 @@ private final class ObserverHandles: @unchecked Sendable {
     }
 }
 
+@MainActor protocol AudioSessionControlling: AnyObject {
+    var isActive: Bool { get }
+    var outputVolume: Float { get }
+    func activate(preferredBufferDuration: TimeInterval) throws
+    func setPreferredBufferDuration(_ duration: TimeInterval)
+    func deactivate()
+    func markExternallyDeactivated()
+}
+
+#if os(iOS)
+@MainActor final class SystemAudioSessionController: AudioSessionControlling {
+    private(set) var isActive = false
+    var outputVolume: Float { AVAudioSession.sharedInstance().outputVolume }
+
+    func activate(preferredBufferDuration: TimeInterval) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+        try session.setPreferredIOBufferDuration(preferredBufferDuration)
+        try session.setActive(true)
+        isActive = true
+    }
+
+    func setPreferredBufferDuration(_ duration: TimeInterval) {
+        try? AVAudioSession.sharedInstance().setPreferredIOBufferDuration(duration)
+    }
+
+    func deactivate() {
+        guard isActive else { return }
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            isActive = false
+        } catch {
+            // Leave isActive true so subsequent cleanup retries deactivation.
+        }
+    }
+
+    func markExternallyDeactivated() {
+        isActive = false
+    }
+}
+#else
+@MainActor final class SystemAudioSessionController: AudioSessionControlling {
+    private(set) var isActive = false
+    let outputVolume: Float = 0.5
+    func activate(preferredBufferDuration: TimeInterval) throws {}
+    func setPreferredBufferDuration(_ duration: TimeInterval) {}
+    func deactivate() { isActive = false }
+    func markExternallyDeactivated() { isActive = false }
+}
+#endif
+
 @MainActor final class AudioModel: ObservableObject {
     static let shared = AudioModel()
     static let defaultVolume: Float = 0.7
 
     #if AUDIO_TESTING
     let spatialDisplay = SpatialDisplayState()
+    var audioSession: any AudioSessionControlling = SystemAudioSessionController()
+    var stopFadeDurationNanoseconds: UInt64 = 2_500_000_000
     var testOfflineSampleRate: Double?
     var enableLifecycleInOfflineMode = false
     var backgroundStateProvider: (() -> Bool)?
@@ -97,6 +150,9 @@ private final class ObserverHandles: @unchecked Sendable {
     func handleSystemVolumeChangeForTesting(_ volume: Float) {
         handleSystemVolumeChange(volume)
     }
+    #else
+    private let audioSession: any AudioSessionControlling = SystemAudioSessionController()
+    private let stopFadeDurationNanoseconds: UInt64 = 2_500_000_000
     #endif
 
     @Published var preferences: ScenePreferences {
@@ -175,9 +231,6 @@ private final class ObserverHandles: @unchecked Sendable {
     private var isBackgrounded = false
     private let highVolumeThreshold: Float = 0.65
     private var cushionTriggerVolume: Float = 0
-    #if os(iOS)
-    private var audioSessionActive = false
-    #endif
 
     deinit {
         let box = observers
@@ -427,12 +480,53 @@ private final class ObserverHandles: @unchecked Sendable {
         #endif
     }
 
+    private var sessionDisabledForOffline: Bool { timersDisabledForOffline }
+
     private func deactivateAudioSessionIfNeeded() {
-        #if os(iOS)
-        guard audioSessionActive, !offlineRendering else { return }
-        audioSessionActive = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
+        guard !sessionDisabledForOffline else { return }
+        audioSession.deactivate()
+    }
+
+    // Single chokepoint for all non-playing transitions so stop tasks, retry tasks,
+    // DSP state, audio session, Now Playing, and timers can never drift apart.
+    private func haltPlayback(
+        target: PlaybackState,
+        externalSessionDeactivation: Bool = false,
+        tearDownEngine: Bool = false,
+        notifyDSP: Bool = true
+    ) {
+        flushPreferences()
+        cancelStopTask()
+        spatialRenderingActive = false
+        // Only resetTimerCountdown() and play() (after resetting timer) may clear .expired.
+        playbackState = (playbackState == .expired) ? .expired : target
+        if tearDownEngine {
+            tearDown()
+        } else {
+            if notifyDSP {
+                send(updateNowPlaying: false)
+            }
+            audioEngine.engine?.pause()
+            audioEngine.markScenePaused()
+        }
+        // Cancel after the final send() so a full DSP queue cannot recreate a live retry task.
+        cancelSendRetry()
+        if externalSessionDeactivation {
+            audioSession.markExternallyDeactivated()
+        } else {
+            deactivateAudioSessionIfNeeded()
+        }
+        updateNowPlaying()
+        syncTimers()
+    }
+
+    private func handleTimerExpiry() {
+        let wasPlaying = playing
+        remaining = 0
+        playbackState = .expired
+        if wasPlaying {
+            pause()
+        }
     }
 
     @discardableResult func play() -> Bool {
@@ -440,19 +534,10 @@ private final class ObserverHandles: @unchecked Sendable {
     }
 
     private func abortAutomaticPlaybackForRouteLoss() {
-        if playbackState != .expired {
-            playbackState = .idle
-        }
-        spatialRenderingActive = false
         if !rebuilding && audioEngine.engine != nil {
             outputRouteChanged()
         } else {
-            cancelSendRetry()
-            audioEngine.engine?.pause()
-            audioEngine.markScenePaused()
-            deactivateAudioSessionIfNeeded()
-            updateNowPlaying()
-            syncTimers()
+            haltPlayback(target: .idle, notifyDSP: false)
         }
     }
 
@@ -469,28 +554,27 @@ private final class ObserverHandles: @unchecked Sendable {
         var didResetExpiredTimer = false
         do {
             var shouldCushion = false
-            #if os(iOS)
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-            try session.setPreferredIOBufferDuration(isBackgrounded ? 0.0853 : 0.0464)
-            try session.setActive(true)
-            audioSessionActive = true
-            let lostRouteAfterActivate = refreshOutputRoute(pauseOnDeviceChange: false)
-            if automatic && lostRouteAfterActivate {
-                abortAutomaticPlaybackForRouteLoss()
-                return false
+            if !sessionDisabledForOffline {
+                try audioSession.activate(preferredBufferDuration: isBackgrounded ? 0.0853 : 0.0464)
+                let lostRouteAfterActivate = refreshOutputRoute(pauseOnDeviceChange: false)
+                if automatic && lostRouteAfterActivate {
+                    abortAutomaticPlaybackForRouteLoss()
+                    return false
+                }
+                let currentVolume = audioSession.outputVolume
+                if !isBuiltInSpeaker && currentVolume > highVolumeThreshold {
+                    cushionTriggerVolume = currentVolume
+                    shouldCushion = true
+                }
             }
-            let currentVolume = session.outputVolume
-            if !isBuiltInSpeaker && currentVolume > highVolumeThreshold {
-                cushionTriggerVolume = currentVolume
-                shouldCushion = true
-            }
-            #endif
             if playbackState == .expired || dspFinished() {
                 didResetExpiredTimer = true
                 timerStartRemaining = -1
                 timerRevision &+= 1
                 remaining = preferences.timer == 0 ? -1 : Double(preferences.timer * 60)
+                if playbackState == .expired {
+                    playbackState = .idle
+                }
             }
             if audioEngine.engine == nil {
                 #if AUDIO_TESTING
@@ -512,13 +596,7 @@ private final class ObserverHandles: @unchecked Sendable {
             syncTimers()
             return true
         } catch {
-            cancelSendRetry()
-            spatialRenderingActive = false
-            playbackState = (wasExpiredBeforePlay && !didResetExpiredTimer) ? .expired : .idle
-            send(updateNowPlaying: false)
-            deactivateAudioSessionIfNeeded()
-            updateNowPlaying()
-            syncTimers()
+            haltPlayback(target: (wasExpiredBeforePlay && !didResetExpiredTimer) ? .expired : .idle)
             activeError = .startFailed
             return false
         }
@@ -548,44 +626,41 @@ private final class ObserverHandles: @unchecked Sendable {
             }
         }
 
+        let target: PlaybackState
         let shouldFade: Bool
         if expired || previous == .expired {
-            playbackState = .expired
+            target = .expired
             shouldFade = !immediate && audioEngine.isRunning
         } else if immediate {
-            playbackState = .idle
+            target = .idle
             shouldFade = false
         } else if case .playing(let cushioned) = previous {
             // Preserve cushion through fade-out so pausing never jumps louder.
-            playbackState = .fadingOut(cushioned: cushioned)
+            target = .fadingOut(cushioned: cushioned)
             shouldFade = true
         } else {
-            playbackState = .idle
+            target = .idle
             shouldFade = false
         }
 
+        if !shouldFade {
+            haltPlayback(target: target)
+            return
+        }
+        playbackState = target
         send(updateNowPlaying: false)
         cancelStopTask()
         updateNowPlaying()
         syncTimers()
-        if !shouldFade {
-            cancelSendRetry()
-            audioEngine.engine?.pause()
-            audioEngine.markScenePaused()
-            deactivateAudioSessionIfNeeded()
-            return
-        }
+        let fadeDelay = stopFadeDurationNanoseconds
         stopTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            try? await Task.sleep(nanoseconds: fadeDelay)
             guard !Task.isCancelled, let self, !self.playing else { return }
             self.stopTask = nil
-            self.cancelSendRetry()
-            self.audioEngine.engine?.pause()
-            self.audioEngine.markScenePaused()
-            if case .fadingOut = self.playbackState {
-                self.playbackState = .idle
-            }
-            self.deactivateAudioSessionIfNeeded()
+            self.haltPlayback(
+                target: self.playbackState == .expired ? .expired : .idle,
+                notifyDSP: false
+            )
         }
     }
 
@@ -616,7 +691,6 @@ private final class ObserverHandles: @unchecked Sendable {
     func outputRouteChanged() {
         pause(immediate: true)
         rebuildIfNeeded()
-        deactivateAudioSessionIfNeeded()
     }
 
     private func snapshotTimerStateBeforeStop() -> Bool {
@@ -646,23 +720,22 @@ private final class ObserverHandles: @unchecked Sendable {
         let wasPlaying = playing
         let snapshotExpired = snapshotTimerStateBeforeStop()
         let expired = (playbackState == .expired) || snapshotExpired
-        if !wasPlaying || expired {
-            cancelStopTask()
-            if expired {
-                playbackState = .expired
-            } else if case .fadingOut = playbackState {
-                playbackState = .idle
-            }
-        }
-        tearDown()
-        timerRevision &+= 1
         if wasPlaying && !expired {
+            tearDown()
+            timerRevision &+= 1
             _ = play(automatic: true)
-        } else {
-            updateNowPlaying()
-            deactivateAudioSessionIfNeeded()
-            syncTimers()
+            return
         }
+        let target: PlaybackState
+        if expired {
+            target = .expired
+        } else if case .fadingOut = playbackState {
+            target = .idle
+        } else {
+            target = playbackState
+        }
+        haltPlayback(target: target, tearDownEngine: true)
+        timerRevision &+= 1
     }
 
     // MARK: - Spatial Motion & Timer Scheduling
@@ -698,13 +771,11 @@ private final class ObserverHandles: @unchecked Sendable {
         if backgrounded {
             flushPreferences()
         }
-        #if os(iOS)
-        if changed && playing && !offlineRendering {
+        if changed && playing && !sessionDisabledForOffline {
             // Larger IO buffer when locked cuts audio-thread wakeups nearly in half;
             // smaller buffer in foreground keeps live slider morphing immediate.
-            try? AVAudioSession.sharedInstance().setPreferredIOBufferDuration(backgrounded ? 0.0853 : 0.0464)
+            audioSession.setPreferredBufferDuration(backgrounded ? 0.0853 : 0.0464)
         }
-        #endif
         if !backgrounded && playing {
             pollPlaybackStatus()
         }
@@ -738,11 +809,7 @@ private final class ObserverHandles: @unchecked Sendable {
             }
         )
         if expiredNow {
-            let wasPlaying = playing
-            playbackState = .expired
-            if wasPlaying {
-                pause()
-            }
+            handleTimerExpiry()
         }
     }
 
@@ -759,12 +826,8 @@ private final class ObserverHandles: @unchecked Sendable {
     }
 
     func pollPlaybackStatus() {
-        let wasPlaying = playing
         if refreshRemainingFromDSP() {
-            playbackState = .expired
-            if wasPlaying {
-                pause()
-            }
+            handleTimerExpiry()
         }
     }
 
@@ -915,17 +978,11 @@ private final class ObserverHandles: @unchecked Sendable {
     }
 
     private func resetMedia() {
-        cancelStopTask()
         nowPlaying.cancelArtwork()
         let snapshotExpired = snapshotTimerStateBeforeStop()
-        let expired = (playbackState == .expired) || snapshotExpired
-        playbackState = expired ? .expired : .idle
-        #if os(iOS)
-        audioSessionActive = false
-        #endif
-        tearDown()
+        let target: PlaybackState = (playbackState == .expired || snapshotExpired) ? .expired : .idle
+        haltPlayback(target: target, externalSessionDeactivation: true, tearDownEngine: true)
         timerRevision &+= 1
-        updateNowPlaying()
         activeError = .mediaReset
     }
 
@@ -933,21 +990,16 @@ private final class ObserverHandles: @unchecked Sendable {
         if began {
             let resumeOnEnd = playing
             let expiredBefore = (playbackState == .expired) || refreshRemainingFromDSP() || isDSPExpired()
-            #if os(iOS)
-            audioSessionActive = false
-            #endif
             if expiredBefore {
                 remaining = 0
+            }
+            haltPlayback(target: expiredBefore ? .expired : .idle, externalSessionDeactivation: true)
+            let expiredAfter = (playbackState == .expired) || refreshRemainingFromDSP() || isDSPExpired()
+            if expiredAfter {
+                remaining = 0
                 playbackState = .expired
-                pause(immediate: true)
             } else {
-                pause(immediate: true)
-                if playbackState == .expired || refreshRemainingFromDSP() || isDSPExpired() {
-                    remaining = 0
-                    playbackState = .expired
-                } else {
-                    playbackState = .interrupted(resumeOnEnd: resumeOnEnd)
-                }
+                playbackState = .interrupted(resumeOnEnd: resumeOnEnd)
             }
         } else {
             guard case .interrupted(let resumeOnEnd) = playbackState else { return }

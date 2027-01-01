@@ -677,6 +677,255 @@ import NoiseDSP
         print("PASS rebuild during expiry/mid-fade and media reset preserving .expired")
     }
 
+    @MainActor final class MockAudioSession: AudioSessionControlling {
+        private(set) var isActive = false
+        var outputVolume: Float = 0.5
+        var failNextActivate = false
+        var failNextDeactivate = false
+        private(set) var activateCount = 0
+        private(set) var deactivateCount = 0
+        private(set) var failedDeactivateCount = 0
+        private(set) var externalDeactivateCount = 0
+        private(set) var requestedBufferDurations: [TimeInterval] = []
+
+        func activate(preferredBufferDuration: TimeInterval) throws {
+            requestedBufferDurations.append(preferredBufferDuration)
+            if failNextActivate {
+                failNextActivate = false
+                throw NSError(domain: "Still.MockSession", code: 1)
+            }
+            activateCount += 1
+            isActive = true
+        }
+
+        func setPreferredBufferDuration(_ duration: TimeInterval) {
+            requestedBufferDurations.append(duration)
+        }
+
+        func deactivate() {
+            guard isActive else { return }
+            if failNextDeactivate {
+                failNextDeactivate = false
+                failedDeactivateCount += 1
+                return
+            }
+            isActive = false
+            deactivateCount += 1
+        }
+
+        func markExternallyDeactivated() {
+            isActive = false
+            externalDeactivateCount += 1
+        }
+    }
+
+    @MainActor private static func waitUntil(timeoutMs: Int = 500, condition: () -> Bool) async -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1000.0
+        while !condition() {
+            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return true
+    }
+
+    // Root-cause invariant test: every non-playing path routes through haltPlayback and
+    // keeps audio session activation, stopTask, cushion, and .expired state synchronized.
+    @MainActor static func testAudioSessionAndStopTaskInvariants() async throws {
+        // 1. High-volume headphone cushioning, buffer duration scaling, repeated smooth Pause,
+        // and real delayed stopTask completion.
+        do {
+            let session = MockAudioSession()
+            session.outputVolume = 0.85
+            let model = makeOfflineModel(timer: 0)
+            defer { model.tearDown() }
+            model.audioSession = session
+            model.stopFadeDurationNanoseconds = 30_000_000
+            model.testRouteQueryOverride = { ("Headphones", false, false) }
+
+            try require(model.play(), "Mock session play must succeed")
+            try require(model.playbackState == .playing(cushioned: true) && session.isActive,
+                        "High-volume headphones must activate cushioned session")
+            model.setBackgrounded(true)
+            model.setBackgrounded(false)
+            try require(session.requestedBufferDurations.suffix(2) == [0.0853, 0.0464],
+                        "Background transitions must scale preferred IO buffer duration")
+
+            model.pause(immediate: false)
+            try require(model.playbackState == .fadingOut(cushioned: true) && model.hasPendingStopTask && session.isActive,
+                        "Smooth pause keeps session active while fading")
+            model.pause(immediate: false)
+            try require(model.playbackState == .fadingOut(cushioned: true) && model.hasPendingStopTask && session.isActive,
+                        "Repeated smooth pause preserves fade task and session")
+
+            try require(await waitUntil { !model.hasPendingStopTask },
+                        "Completed stopTask must finish within timeout")
+            try require(model.playbackState == .idle && !model.hasPendingStopTask && !model.highVolumeCushionActive,
+                        "Completed stopTask must clear handle, cushion, and transition to .idle")
+            try require(!session.isActive && session.deactivateCount == 1,
+                        "Completed stopTask must deactivate audio session exactly once")
+        }
+
+        // 2. Poll expiry -> delayed stopTask completion leaves .expired with deactivated session.
+        do {
+            let session = MockAudioSession()
+            let model = makeOfflineModel(timer: 1)
+            defer { model.tearDown() }
+            model.audioSession = session
+            model.stopFadeDurationNanoseconds = 30_000_000
+
+            try require(model.play() && session.isActive, "Play activates session")
+            for _ in 0..<2880 { _ = try model.renderOffline() }
+            model.pollPlaybackStatus()
+            try require(model.playbackState == .expired && model.hasPendingStopTask && session.isActive,
+                        "Poll expiry schedules delayed stop")
+            try require(await waitUntil { !model.hasPendingStopTask },
+                        "Post-expiry stopTask must finish within timeout")
+            try require(model.playbackState == .expired && !model.hasPendingStopTask && !session.isActive,
+                        "Post-expiry stopTask must preserve .expired, clear handle, and deactivate session")
+            let rate = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double
+            try require(rate == 0.0, "Post-expiry Now Playing rate must remain 0.0")
+        }
+
+        // 3. Poll expiry -> immediate rebuildIfNeeded() cancels stopTask and deactivates session immediately.
+        do {
+            let session = MockAudioSession()
+            let model = makeOfflineModel(timer: 1)
+            defer { model.tearDown() }
+            model.audioSession = session
+
+            try require(model.play() && session.isActive, "Play activates session")
+            for _ in 0..<2880 { _ = try model.renderOffline() }
+            model.pollPlaybackStatus()
+            try require(model.hasPendingStopTask && session.isActive, "Expected active stopTask and session")
+            model.rebuildIfNeeded()
+            try require(model.playbackState == .expired && !model.hasPendingStopTask && !session.isActive,
+                        "Expired rebuildIfNeeded() must cancel stopTask and deactivate session immediately")
+        }
+
+        // 4. Mid-fade .fadingOut(cushioned: true) -> rebuildIfNeeded() cancels stopTask, drops cushion, deactivates session.
+        do {
+            let session = MockAudioSession()
+            session.outputVolume = 0.85
+            let model = makeOfflineModel(timer: 0)
+            defer { model.tearDown() }
+            model.audioSession = session
+            model.testRouteQueryOverride = { ("Headphones", false, false) }
+
+            try require(model.play() && session.isActive, "Play activates session")
+            model.pause(immediate: false)
+            try require(model.playbackState == .fadingOut(cushioned: true) && session.isActive, "Expected cushioned fade")
+            model.rebuildIfNeeded()
+            try require(model.playbackState == .idle && !model.hasPendingStopTask && !model.highVolumeCushionActive && !session.isActive,
+                        "Mid-fade rebuild must cancel stopTask, drop cushion, and deactivate session")
+        }
+
+        // 5. Expiry -> route rebuild -> failed session activation preserves .expired -> retry resets full timer.
+        do {
+            let session = MockAudioSession()
+            let model = makeOfflineModel(timer: 1)
+            defer { model.tearDown() }
+            model.audioSession = session
+
+            try require(model.play() && session.isActive, "Play activates session")
+            for _ in 0..<2880 { _ = try model.renderOffline() }
+            model.outputRouteChanged()
+            try require(model.playbackState == .expired && !session.isActive, "Expected .expired with inactive session")
+            session.failNextActivate = true
+            try require(!model.play(), "Failed session activation must return false")
+            try require(model.playbackState == .expired && !session.isActive && model.activeError == .startFailed,
+                        "Failed activation must preserve .expired and inactive session")
+            model.backgroundStateProvider = { true }
+            try require(model.play() && model.playing && session.isActive && model.remaining >= 59.0,
+                        "Retry after failed activation must reset full timer and activate session")
+            let delay = model.countdownOneShotDelay ?? 0
+            try require(delay > 59.0 && delay < 63.0, "Retry one-shot must be ~61s (got \(delay))")
+        }
+
+        // 6. Route loss AFTER session.activate() during automatic interruption resume aborts and deactivates session.
+        do {
+            let session = MockAudioSession()
+            let model = makeOfflineModel(timer: 15)
+            defer { model.tearDown() }
+            model.audioSession = session
+            var callIndex = 0
+            model.testRouteQueryOverride = { ("Headphones", false, false) }
+            try require(model.play() && session.isActive, "Initial headphone play activates session")
+            model.handleInterruptionForTesting(began: true)
+            try require(!session.isActive && session.externalDeactivateCount == 1,
+                        "Interruption began must mark session externally deactivated")
+            model.testRouteQueryOverride = {
+                callIndex += 1
+                // First query (before session.activate): still false; second query (after activate): route lost!
+                return ("Speaker", callIndex == 2, callIndex >= 2)
+            }
+            model.handleInterruptionForTesting(began: false, shouldResume: true)
+            try require(callIndex == 2 && session.activateCount == 2 && session.deactivateCount == 1,
+                        "Automatic resume must activate session once and deactivate once after post-activate route loss")
+            try require(!model.playing && !session.isActive && model.activeError == nil,
+                        "Post-activate route loss must abort cleanly and deactivate session")
+        }
+
+        // 7. Failed engine construction after expiry and teardown clears .expired consistently with reset remaining.
+        do {
+            let session = MockAudioSession()
+            let model = makeOfflineModel(timer: 1)
+            defer { model.tearDown() }
+            model.audioSession = session
+
+            try require(model.play() && session.isActive, "Play activates session")
+            for _ in 0..<2880 { _ = try model.renderOffline() }
+            model.outputRouteChanged()
+            try require(model.playbackState == .expired && !session.isActive, "Expected .expired after route rebuild")
+            model.testOfflineSampleRate = -1
+            try require(!model.play(), "Invalid offline sample rate must fail engine construction")
+            try require(model.playbackState == .idle && model.remaining == 60.0 && !session.isActive && model.activeError == .startFailed,
+                        "Failed engine construction after timer reset must leave .idle with reset remaining and inactive session")
+        }
+
+        // 8. Failed session deactivation keeps isActive true so subsequent cleanup retries deactivation.
+        do {
+            let session = MockAudioSession()
+            let model = makeOfflineModel(timer: 0)
+            defer { model.tearDown() }
+            model.audioSession = session
+
+            try require(model.play() && session.isActive, "Play activates session")
+            session.failNextDeactivate = true
+            model.pause(immediate: true)
+            try require(model.playbackState == .idle && session.isActive && session.failedDeactivateCount == 1 && session.deactivateCount == 0,
+                        "Failed deactivation must keep isActive true")
+            model.pause(immediate: true)
+            try require(!session.isActive && session.deactivateCount == 1,
+                        "Subsequent cleanup must retry and succeed in deactivating session")
+        }
+
+        // 9. Rapid pause -> play -> pause ensures the canceled first stopTask never stops or clears the replacement.
+        do {
+            let session = MockAudioSession()
+            let model = makeOfflineModel(timer: 0)
+            defer { model.tearDown() }
+            model.audioSession = session
+            model.stopFadeDurationNanoseconds = 30_000_000
+
+            try require(model.play() && session.isActive, "Play activates session")
+            model.pause(immediate: false)
+            try require(model.hasPendingStopTask, "First smooth pause schedules stopTask")
+            model.stopFadeDurationNanoseconds = 150_000_000
+            try require(model.play() && model.playing && !model.hasPendingStopTask, "Play cancels first stopTask")
+            model.pause(immediate: false)
+            try require(model.playbackState == .fadingOut(cushioned: false) && model.hasPendingStopTask && session.isActive,
+                        "Second smooth pause schedules replacement stopTask")
+            try await Task.sleep(nanoseconds: 70_000_000)
+            try require(model.playbackState == .fadingOut(cushioned: false) && model.hasPendingStopTask && session.isActive,
+                        "Canceled first stopTask must not stop or clear replacement stopTask")
+            try require(await waitUntil(timeoutMs: 500) { !model.hasPendingStopTask },
+                        "Replacement stopTask must finish within timeout")
+            try require(model.playbackState == .idle && !session.isActive && session.deactivateCount == 1,
+                        "Replacement stopTask must complete fade and deactivate session once")
+        }
+        print("PASS MockAudioSession and stopTask invariants (all 9 paths)")
+    }
+
     @MainActor static func main() async throws {
         let defaults = UserDefaults.standard
         let saved = defaults.data(forKey: ScenePreferences.key)
@@ -706,6 +955,7 @@ import NoiseDSP
         try testPausePreservesVolumeCushion()
         try testRouteLossAndNearestTimer()
         try testRebuildAndMediaResetStateTransitions()
+        try await testAudioSessionAndStopTaskInvariants()
         print("PASS AudioLifecycle suite")
     }
 }
