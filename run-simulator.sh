@@ -2,9 +2,39 @@
 # No Apple ID or signing is required for a simulator build.
 set -euo pipefail
 cd "$(dirname "$0")"
-if [ ! -f Still.xcodeproj/project.pbxproj ]; then
-    python3 generate_project.py
-fi
+python3 - <<'PY'
+import json, pathlib, plistlib, subprocess, sys
+
+pbx = pathlib.Path("Still.xcodeproj/project.pbxproj")
+args = [sys.executable, "generate_project.py"]
+if pbx.is_file():
+    raw = subprocess.check_output(["plutil", "-convert", "json", "-o", "-", str(pbx)])
+    objs = json.loads(raw)["objects"]
+    proj = next((o for o in objs.values() if o.get("isa") == "PBXProject"), None)
+    if proj:
+        pconfs = objs[proj["buildConfigurationList"]]["buildConfigurations"]
+        bundle_id = objs[pconfs[0]]["buildSettings"].get("STILL_APP_BUNDLE_IDENTIFIER")
+        if bundle_id:
+            args.extend(["--bundle-id", bundle_id])
+    target = next((o for o in objs.values() if o.get("isa") == "PBXNativeTarget" and o.get("name") == "Still"), None)
+    if target:
+        tconfs = objs[target["buildConfigurationList"]]["buildConfigurations"]
+        tsettings = objs[tconfs[0]]["buildSettings"]
+        if "STILL_SPATIAL_CAPABILITIES" in str(tsettings.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS", "")):
+            args.append("--spatial-capabilities")
+        team_id = tsettings.get("DEVELOPMENT_TEAM")
+        if team_id:
+            args.extend(["--team-id", team_id])
+        plist_path = pathlib.Path("macOS-Info.plist")
+        proj_build = tsettings.get("CURRENT_PROJECT_VERSION")
+        if proj_build and plist_path.is_file():
+            with plist_path.open("rb") as f:
+                plist_build = str(plistlib.load(f).get("CFBundleVersion", ""))
+            # Preserve an explicit --build-number override unless macOS-Info.plist was bumped more recently.
+            if str(proj_build) != plist_build and plist_path.stat().st_mtime <= pbx.stat().st_mtime:
+                args.extend(["--build-number", str(proj_build)])
+subprocess.check_call(args)
+PY
 mkdir -p build/simulator
 xcodebuild -project Still.xcodeproj -scheme Still -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \

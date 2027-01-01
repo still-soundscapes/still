@@ -7,6 +7,14 @@ import Security
 
 // Holds audio graph and DSP handles so deinit can tear down safely on the main queue
 // even if the final reference to SpatialAudioEngine drops off-main.
+#if os(macOS)
+private let defaultOutputAddress = AudioObjectPropertyAddress(
+    mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+    mScope: kAudioObjectPropertyScopeGlobal,
+    mElement: kAudioObjectPropertyElementMain
+)
+#endif
+
 private final class EngineResources: @unchecked Sendable {
     var engine: AVAudioEngine?
     var stereoSource: AVAudioSourceNode?
@@ -53,11 +61,7 @@ private final class EngineResources: @unchecked Sendable {
     func stopDeviceMonitoring() {
         #if os(macOS)
         guard let listener = defaultDeviceListener else { return }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = defaultOutputAddress
         _ = AudioObjectRemovePropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &address,
@@ -75,13 +79,11 @@ private final class EngineResources: @unchecked Sendable {
     private let resources = EngineResources()
 
     var engine: AVAudioEngine? { resources.engine }
-    var stereoSource: AVAudioSourceNode? { resources.stereoSource }
     var primaryDSP: OpaquePointer? { resources.primaryDSP }
     var sceneEngine: OpaquePointer? { resources.sceneEngine }
     var spatialDSPs: [OpaquePointer] { resources.spatialDSPs }
     var spatialNodes: [AVAudioSourceNode] { resources.spatialNodes }
     var environment: AVAudioEnvironmentNode? { resources.environment }
-    var outputLimiter: AVAudioUnitEffect? { resources.outputLimiter }
     var checkDSP: OpaquePointer? { resources.checkDSP }
     var checkNode: AVAudioSourceNode? { resources.checkNode }
     var isRunning: Bool { resources.engine?.isRunning == true }
@@ -182,6 +184,10 @@ private final class EngineResources: @unchecked Sendable {
         emitter.reverbBlend = 0
     }
 
+    private static func buildError(_ code: Int, _ message: String = "Could not create audio sources.") -> NSError {
+        NSError(domain: "Still.Audio", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
     nonisolated private static func zeroBuffers(_ list: UnsafeMutableAudioBufferListPointer) {
         for buffer in list {
             if let data = buffer.mData, buffer.mDataByteSize > 0 {
@@ -190,30 +196,27 @@ private final class EngineResources: @unchecked Sendable {
         }
     }
 
+    nonisolated private static func monoTarget(
+        _ buffers: UnsafeMutablePointer<AudioBufferList>, _ frameCount: UInt32
+    ) -> (UnsafeMutablePointer<Float>?, UInt32, OSStatus) {
+        let list = UnsafeMutableAudioBufferListPointer(buffers)
+        guard list.count == 1, let data = list[0].mData else {
+            zeroBuffers(list)
+            return (nil, 0, kAudio_ParamError)
+        }
+        let frames = min(frameCount, list[0].mDataByteSize / UInt32(MemoryLayout<Float>.stride))
+        if frames < frameCount { zeroBuffers(list) }
+        return (frames > 0 ? data.assumingMemoryBound(to: Float.self) : nil, frames, noErr)
+    }
+
     nonisolated static func monoSource(pointer: OpaquePointer, format: AVAudioFormat) -> AVAudioSourceNode {
         AVAudioSourceNode(format: format) { isSilence, _, frameCount, buffers in
-            let list = UnsafeMutableAudioBufferListPointer(buffers)
-            guard !list.isEmpty else {
+            let (out, frames, status) = Self.monoTarget(buffers, frameCount)
+            guard let out else {
                 isSilence.pointee = true
-                return kAudio_ParamError
+                return status
             }
-            guard list.count == 1, let data = list[0].mData else {
-                Self.zeroBuffers(list)
-                isSilence.pointee = true
-                return kAudio_ParamError
-            }
-            let stride = UInt32(MemoryLayout<Float>.stride)
-            let capacityFrames = list[0].mDataByteSize / stride
-            let frames = min(frameCount, capacityFrames)
-            guard frames > 0 else {
-                Self.zeroBuffers(list)
-                isSilence.pointee = true
-                return noErr
-            }
-            if frames < frameCount {
-                Self.zeroBuffers(list)
-            }
-            noise_render(pointer, data.assumingMemoryBound(to: Float.self), nil, frames)
+            noise_render(pointer, out, nil, frames)
             return noErr
         }
     }
@@ -224,47 +227,21 @@ private final class EngineResources: @unchecked Sendable {
         fallbackPointer: OpaquePointer?,
         format: AVAudioFormat
     ) -> AVAudioSourceNode {
-        AVAudioSourceNode(format: format) { isSilence, timestamp, frameCount, buffers in
-            let list = UnsafeMutableAudioBufferListPointer(buffers)
-            guard !list.isEmpty else {
+        AVAudioSourceNode(format: format) { isSilence, _, frameCount, buffers in
+            let (out, frames, status) = Self.monoTarget(buffers, frameCount)
+            guard let out else {
                 isSilence.pointee = true
-                return kAudio_ParamError
-            }
-            guard list.count == 1, let data = list[0].mData else {
-                Self.zeroBuffers(list)
-                isSilence.pointee = true
-                return kAudio_ParamError
-            }
-            let stride = UInt32(MemoryLayout<Float>.stride)
-            let capacityFrames = list[0].mDataByteSize / stride
-            let frames = min(frameCount, capacityFrames)
-            guard frames > 0 else {
-                Self.zeroBuffers(list)
-                isSilence.pointee = true
-                return noErr
-            }
-            if frames < frameCount {
-                Self.zeroBuffers(list)
-            }
-            let out = data.assumingMemoryBound(to: Float.self)
-            let sampleTime: Int64
-            if (timestamp.pointee.mFlags.rawValue & AudioTimeStampFlags.sampleTimeValid.rawValue) != 0,
-               timestamp.pointee.mSampleTime.isFinite,
-               timestamp.pointee.mSampleTime >= Double(Int64.min / 2),
-               timestamp.pointee.mSampleTime <= Double(Int64.max / 2) {
-                sampleTime = Int64(timestamp.pointee.mSampleTime.rounded())
-            } else {
-                sampleTime = 0
+                return status
             }
             #if AUDIO_TESTING
             if let fallbackPointer, noise_scene_get_bypass(sceneEngine) != 0 {
                 noise_render(fallbackPointer, out, nil, frames)
             } else {
-                noise_scene_render_channel(sceneEngine, channelIndex, sampleTime, out, frames)
+                noise_scene_render_channel(sceneEngine, channelIndex, 0, out, frames)
             }
             #else
             _ = fallbackPointer
-            noise_scene_render_channel(sceneEngine, channelIndex, sampleTime, out, frames)
+            noise_scene_render_channel(sceneEngine, channelIndex, 0, out, frames)
             #endif
             return noErr
         }
@@ -327,11 +304,7 @@ private final class EngineResources: @unchecked Sendable {
         let sr = offlineRate ?? hardware!.sampleRate
         guard sr.isFinite, sr > 0, offlineRate != nil || hardware!.channelCount > 0,
               let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2) else {
-            throw NSError(
-                domain: "Still.Audio",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "No output device is available."]
-            )
+            throw Self.buildError(1, "No output device is available.")
         }
         // Enter manual mode before touching the main mixer, so tests don't inherit device configuration.
         if offlineRate != nil {
@@ -351,7 +324,7 @@ private final class EngineResources: @unchecked Sendable {
             if product {
                 guard let sEngine = noise_scene_create(sr, seed) else {
                     tearDown()
-                    throw NSError(domain: "Still.Audio", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create v3 spatial scene engine."])
+                    throw Self.buildError(2, "Could not create v3 spatial scene engine.")
                 }
                 resources.sceneEngine = sEngine
             }
@@ -365,17 +338,13 @@ private final class EngineResources: @unchecked Sendable {
             if allocateLegacyDSPs {
                 guard let ptr = noise_create(sr, seed) else {
                     tearDown()
-                    throw NSError(domain: "Still.Audio", code: 2)
+                    throw Self.buildError(2)
                 }
                 resources.primaryDSP = ptr
                 for i in 0..<count {
                     guard let pointer = i == 0 ? ptr : noise_create(sr, seed &+ UInt64(i) &* 7919) else {
                         tearDown()
-                        throw NSError(
-                            domain: "Still.Audio",
-                            code: 2,
-                            userInfo: [NSLocalizedDescriptionKey: "Could not create spatial sources."]
-                        )
+                        throw Self.buildError(2, "Could not create spatial sources.")
                     }
                     resources.spatialDSPs.append(pointer)
                 }
@@ -407,11 +376,7 @@ private final class EngineResources: @unchecked Sendable {
                 )
                 guard status == noErr else {
                     tearDown()
-                    throw NSError(
-                        domain: "Still.Audio",
-                        code: Int(status),
-                        userInfo: [NSLocalizedDescriptionKey: "Could not configure output peak protection."]
-                    )
+                    throw Self.buildError(Int(status), "Could not configure output peak protection.")
                 }
                 newEngine.connect(space, to: limiter, format: format)
                 newEngine.connect(limiter, to: newEngine.mainMixerNode, format: format)
@@ -442,7 +407,7 @@ private final class EngineResources: @unchecked Sendable {
             if includeDiagnosticReference {
                 guard let reference = noise_create(sr, seed) else {
                     tearDown()
-                    throw NSError(domain: "Still.Audio", code: 2)
+                    throw Self.buildError(2)
                 }
                 resources.checkDSP = reference
                 let emitter = Self.monoSource(pointer: reference, format: mono)
@@ -456,7 +421,7 @@ private final class EngineResources: @unchecked Sendable {
         }
 
         guard let ptr = noise_create(sr, seed) else {
-            throw NSError(domain: "Still.Audio", code: 2)
+            throw Self.buildError(2)
         }
         let node = Self.makeStereoSource(pointer: ptr, format: format)
         resources.primaryDSP = ptr
@@ -537,11 +502,7 @@ private final class EngineResources: @unchecked Sendable {
 
     func queryOutputRoute() -> (name: String, deviceChanged: Bool, isBuiltInSpeaker: Bool) {
         #if os(macOS)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = defaultOutputAddress
         var device = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr else {
@@ -590,11 +551,7 @@ private final class EngineResources: @unchecked Sendable {
     func startDeviceMonitoring(onChange: @escaping @MainActor () -> Void) {
         #if os(macOS)
         guard resources.defaultDeviceListener == nil else { return }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = defaultOutputAddress
         let listener: AudioObjectPropertyListenerBlock = { _, _ in
             MainActor.assumeIsolated { onChange() }
         }
@@ -608,9 +565,5 @@ private final class EngineResources: @unchecked Sendable {
             resources.defaultDeviceListener = listener
         }
         #endif
-    }
-
-    func stopDeviceMonitoring() {
-        resources.stopDeviceMonitoring()
     }
 }

@@ -116,7 +116,6 @@ private final class LifecycleHandles {
     @Published var playing = false
     @Published private(set) var activeError: AudioError?
     @Published var sampleRate = 0.0
-    @Published var bufferDuration = 0.0
     @Published var remaining = -1.0
 
     var error: String? {
@@ -173,6 +172,20 @@ private final class LifecycleHandles {
         return audioEngine.primaryDSP.map { noise_finished($0) != 0 } ?? false
     }
 
+    private func isDSPExpired() -> Bool {
+        audioEngine.hasActiveDSP && dspTimerRevision() == timerRevision && dspFinished()
+    }
+
+    private func cancelStopTask() {
+        stopTask?.cancel()
+        stopTask = nil
+    }
+
+    private func cancelSendRetry() {
+        sendRetryTask?.cancel()
+        sendRetryTask = nil
+    }
+
     private let lifecycle = LifecycleHandles()
     private var lastMovementTick: TimeInterval?
     private var sceneMotionSpeed = 1.0
@@ -215,9 +228,6 @@ private final class LifecycleHandles {
         }
         #endif
         applyPreferences()
-        if ![0, 15, 30, 60, 120, 240, 480].contains(settings.timer) {
-            settings.timer = 0
-        }
         refreshOutputRoute()
         audioEngine.startDeviceMonitoring { [weak self] in
             self?.refreshOutputRoute()
@@ -300,10 +310,6 @@ private final class LifecycleHandles {
 
     static func configureSpatialEmitter(_ emitter: AVAudioSourceNode) {
         SpatialAudioEngine.configureSpatialEmitter(emitter)
-    }
-
-    static func monoSource(pointer: OpaquePointer, format: AVAudioFormat) -> AVAudioSourceNode {
-        SpatialAudioEngine.monoSource(pointer: pointer, format: format)
     }
 
     // +X right, +Y up, -Z forward. These eight positions serve standalone direction checks.
@@ -559,8 +565,7 @@ private final class LifecycleHandles {
         if !rebuilding && audioEngine.engine != nil {
             outputRouteChanged()
         } else {
-            sendRetryTask?.cancel()
-            sendRetryTask = nil
+            cancelSendRetry()
             audioEngine.engine?.pause()
             audioEngine.markScenePaused()
             deactivateAudioSessionIfNeeded()
@@ -570,8 +575,7 @@ private final class LifecycleHandles {
     }
 
     @discardableResult private func play(automatic: Bool) -> Bool {
-        stopTask?.cancel()
-        stopTask = nil
+        cancelStopTask()
         syncBackgroundState()
         flushPreferences()
         let lostRouteBeforeActivate = refreshOutputRoute(pauseOnDeviceChange: false)
@@ -586,7 +590,6 @@ private final class LifecycleHandles {
             try session.setPreferredIOBufferDuration(isBackgrounded ? 0.0853 : 0.0464)
             try session.setActive(true)
             audioSessionActive = true
-            bufferDuration = session.ioBufferDuration
             let lostRouteAfterActivate = refreshOutputRoute(pauseOnDeviceChange: false)
             if automatic && lostRouteAfterActivate {
                 abortAutomaticPlaybackForRouteLoss()
@@ -626,8 +629,7 @@ private final class LifecycleHandles {
             syncTimers()
             return true
         } catch {
-            sendRetryTask?.cancel()
-            sendRetryTask = nil
+            cancelSendRetry()
             spatialRenderingActive = false
             highVolumeCushionActive = false
             playing = false
@@ -651,13 +653,11 @@ private final class LifecycleHandles {
         playing = false
         // Preserve highVolumeCushionActive through the fade-out so pausing never jumps louder.
         send(updateNowPlaying: false)
-        stopTask?.cancel()
-        stopTask = nil
+        cancelStopTask()
         updateNowPlaying()
         syncTimers()
         if immediate {
-            sendRetryTask?.cancel()
-            sendRetryTask = nil
+            cancelSendRetry()
             audioEngine.engine?.pause()
             audioEngine.markScenePaused()
             highVolumeCushionActive = false
@@ -666,8 +666,7 @@ private final class LifecycleHandles {
         stopTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard !Task.isCancelled, let self, !self.playing else { return }
-            self.sendRetryTask?.cancel()
-            self.sendRetryTask = nil
+            self.cancelSendRetry()
             self.audioEngine.engine?.pause()
             self.audioEngine.markScenePaused()
             self.highVolumeCushionActive = false
@@ -751,8 +750,7 @@ private final class LifecycleHandles {
         let wasPlaying = playing
         let expired = snapshotTimerStateBeforeStop()
         if expired && wasPlaying {
-            stopTask?.cancel()
-            stopTask = nil
+            cancelStopTask()
             resumeAfterInterruption = false
             directionCheck = nil
             highVolumeCushionActive = false
@@ -808,7 +806,6 @@ private final class LifecycleHandles {
             // smaller buffer in foreground keeps live slider morphing immediate.
             let session = AVAudioSession.sharedInstance()
             try? session.setPreferredIOBufferDuration(backgrounded ? 0.0853 : 0.0464)
-            bufferDuration = session.ioBufferDuration
         }
         #endif
         if !backgrounded && playing {
@@ -839,9 +836,7 @@ private final class LifecycleHandles {
                 lifecycle.countdownTimer = timer
             } else if desiredCountdownMode == 2 {
                 refreshRemainingFromDSP()
-                if audioEngine.hasActiveDSP,
-                   dspTimerRevision() == timerRevision,
-                   dspFinished() {
+                if isDSPExpired() {
                     scheduledCountdownMode = 0
                     pause()
                     return
@@ -896,9 +891,7 @@ private final class LifecycleHandles {
 
     func pollPlaybackStatus() {
         refreshRemainingFromDSP()
-        if playing, audioEngine.hasActiveDSP,
-           dspTimerRevision() == timerRevision,
-           dspFinished() {
+        if playing, isDSPExpired() {
             timerExpired = true
             remaining = 0
             pause()
@@ -1038,36 +1031,27 @@ private final class LifecycleHandles {
         }
     }
 
+    private func observe(_ name: Notification.Name, _ action: @escaping @MainActor (AudioModel) -> Void) {
+        lifecycle.observers.append(NotificationCenter.default.addObserver(
+            forName: name, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { if let self { action(self) } }
+        })
+    }
+
+    #if os(iOS)
+    private func rebuildIfOutputChanged() {
+        let stoppedWhilePlaying = playing && !audioEngine.isRunning
+        if audioEngine.iosHardwareFormatChanged() || stoppedWhilePlaying { rebuildIfNeeded() }
+    }
+    #endif
+
     private func installNotifications() {
         #if os(iOS)
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setBackgrounded(true) }
-        })
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setBackgrounded(false) }
-        })
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
-            forName: UIApplication.willResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.flushPreferences() }
-        })
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
-            forName: UIApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.flushPreferences() }
-        })
+        observe(UIApplication.didEnterBackgroundNotification) { $0.setBackgrounded(true) }
+        observe(UIApplication.willEnterForegroundNotification) { $0.setBackgrounded(false) }
+        observe(UIApplication.willResignActiveNotification) { $0.flushPreferences() }
+        observe(UIApplication.willTerminateNotification) { $0.flushPreferences() }
         lifecycle.volumeObserver = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] _, change in
             guard let newVolume = change.newValue else { return }
             Task { @MainActor in
@@ -1097,61 +1081,21 @@ private final class LifecycleHandles {
                     self.outputRouteChanged()
                 } else if reason != .categoryChange {
                     self.refreshOutputRoute()
-                    let stoppedWhilePlaying = self.playing && !self.audioEngine.isRunning
-                    if self.audioEngine.iosHardwareFormatChanged() || stoppedWhilePlaying {
-                        self.rebuildIfNeeded()
-                    }
+                    self.rebuildIfOutputChanged()
                 }
             }
         })
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
-            forName: AVAudioSession.spatialPlaybackCapabilitiesChangedNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                // AVAudioEnvironmentNode (.auto) adapts to spatial/head-tracking updates in place;
-                // avoid tearing down a healthy running engine unless the hardware format changed.
-                self.objectWillChange.send()
-                self.refreshOutputRoute()
-                let stoppedWhilePlaying = self.playing && !self.audioEngine.isRunning
-                if self.audioEngine.iosHardwareFormatChanged() || stoppedWhilePlaying {
-                    self.rebuildIfNeeded()
-                }
-            }
-        })
-        if #available(iOS 17.2, *) {
-            lifecycle.observers.append(NotificationCenter.default.addObserver(
-                forName: AVAudioSession.renderingModeChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.objectWillChange.send() }
-            })
+        observe(AVAudioSession.spatialPlaybackCapabilitiesChangedNotification) { model in
+            // AVAudioEnvironmentNode (.auto) adapts to spatial/head-tracking updates in place;
+            // avoid tearing down a healthy running engine unless the hardware format changed.
+            model.objectWillChange.send()
+            model.refreshOutputRoute()
+            model.rebuildIfOutputChanged()
         }
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
-            forName: AVAudioSession.mediaServicesWereResetNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resetMedia() }
-        })
+        observe(AVAudioSession.mediaServicesWereResetNotification) { $0.resetMedia() }
         #elseif os(macOS)
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
-            forName: NSApplication.willResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.flushPreferences() }
-        })
-        lifecycle.observers.append(NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.flushPreferences() }
-        })
+        observe(NSApplication.willResignActiveNotification) { $0.flushPreferences() }
+        observe(NSApplication.willTerminateNotification) { $0.flushPreferences() }
         #endif
 
         lifecycle.observers.append(NotificationCenter.default.addObserver(
@@ -1171,8 +1115,7 @@ private final class LifecycleHandles {
     }
 
     private func resetMedia() {
-        stopTask?.cancel()
-        stopTask = nil
+        cancelStopTask()
         artworkTask?.cancel()
         artworkTask = nil
         _ = snapshotTimerStateBeforeStop()
@@ -1192,7 +1135,7 @@ private final class LifecycleHandles {
     private func handleInterruption(began: Bool, shouldResume: Bool) {
         if began {
             refreshRemainingFromDSP()
-            let expired = timerExpired || (audioEngine.hasActiveDSP && dspTimerRevision() == timerRevision && dspFinished())
+            let expired = timerExpired || isDSPExpired()
             #if os(iOS)
             audioSessionActive = false
             #endif

@@ -3,7 +3,7 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/art/repo-banner-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="docs/art/repo-banner-light.svg" />
-      <img alt="Still — Some space for yourself. Eight gentle 3D soundscapes for iPhone, iPad, and Mac." src="docs/art/repo-banner-light.svg" width="100%" />
+      <img alt="Still — Some space for yourself. Eight gentle 3D soundscapes for iPhone and iPad." src="docs/art/repo-banner-light.svg" width="100%" />
     </picture>
   </a>
 </p>
@@ -43,7 +43,7 @@ Every soundscape runs live on your device across twelve spatial audio sources, w
 
 ## Highlights
 
-- **Apple Spatial Audio & Head Tracking:** Supports Personalized Spatial Audio and an optional **Head tracking** switch you can turn off in one tap when lying down.
+- **Apple Spatial Audio & Head Tracking (iOS 18+):** Supports Personalized Spatial Audio and an optional **Head tracking** switch you can turn off in one tap when lying down.
 - **Built for bedtime:** Gentle-fade sleep timer (15 minutes to 8 hours), background playback, automatic high-volume soft start on headphones, and overnight wakeup optimization.
 - **Apple ecosystem ready:** iOS Sleep Focus & Siri Shortcuts (`AppIntents`), iOS 18 Control Center toggle (`ControlWidget`), AirPlay 2 to HomePod, and adaptive Light/Dark artwork for iPhone, iPad, and Mac.
 - **Private & offline:** Zero accounts, analytics, or network requests.

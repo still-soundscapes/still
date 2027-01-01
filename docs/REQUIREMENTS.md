@@ -1,4 +1,7 @@
-# Still — platform-independent implementation contract
+# Still — platform-independent implementation contract (Historical Prototype)
+
+> [!NOTE] Historical Prototype Archive
+> This document records the retired v1/v2 Fire/Beach/Fan prototype (including its 17-recording trial). It is superseded by [Architecture-and-3D-Audio.md](Architecture-and-3D-Audio.md), [LICENSE-EXCEPTIONS.md](../LICENSE-EXCEPTIONS.md), and the clean-room C++17 v3 engine in `Sources/NoiseDSP/StillV3Worlds.h`, which ships eight procedural soundscapes with **zero bundled recordings**.
 
 Version 10, 2026-11-12. Procedural listening prototype; not device certification. MUST means required.
 

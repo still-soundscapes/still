@@ -36,21 +36,11 @@ for p in sorted((ROOT/'Sources').rglob('*')):
     if p.name=='StillLiveActivityShared.swift':shared_ref=f
     files.append(f);builds.append(obj('build'+rel,f'isa = PBXBuildFile; fileRef = {f};'))
 
-privacy=obj('PrivacyInfo.xcprivacy','isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT;')
-files.append(privacy)
-privacyBuild=obj('build PrivacyInfo.xcprivacy',f'isa = PBXBuildFile; fileRef = {privacy};')
-strings=obj('Localizable.xcstrings','isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = SOURCE_ROOT;')
-files.append(strings)
-stringsBuild=obj('build Localizable.xcstrings',f'isa = PBXBuildFile; fileRef = {strings};')
-app_resource_builds=[privacyBuild,stringsBuild]
-if (ROOT/'AppShortcuts.xcstrings').is_file():
-    shortcuts=obj('AppShortcuts.xcstrings','isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = AppShortcuts.xcstrings; sourceTree = SOURCE_ROOT;')
-    files.append(shortcuts)
-    app_resource_builds.append(obj('build AppShortcuts.xcstrings',f'isa = PBXBuildFile; fileRef = {shortcuts};'))
-assets=obj('Assets.xcassets','isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = SOURCE_ROOT;')
-files.append(assets)
-assetsBuild=obj('build Assets.xcassets',f'isa = PBXBuildFile; fileRef = {assets};')
-app_resource_builds.append(assetsBuild)
+app_resource_builds=[];refs={}
+for name,kind in (('PrivacyInfo.xcprivacy','text.xml'),('Localizable.xcstrings','text.json.xcstrings'),('AppShortcuts.xcstrings','text.json.xcstrings'),('Assets.xcassets','folder.assetcatalog')):
+    if name=='AppShortcuts.xcstrings' and not (ROOT/name).is_file():continue
+    ref=refs[name]=obj(name,f'isa = PBXFileReference; lastKnownFileType = {kind}; path = {name}; sourceTree = SOURCE_ROOT;')
+    files.append(ref);app_resource_builds.append(obj('build '+name,f'isa = PBXBuildFile; fileRef = {ref};'))
 
 product=obj('product','isa = PBXFileReference; explicitFileType = wrapper.application; path = Still.app; sourceTree = BUILT_PRODUCTS_DIR;')
 product_refs=[product]
@@ -72,7 +62,7 @@ if has_widgets:
     product_refs.append(widget_product)
     widget_sources=obj('widget_sources',f'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = {arr(widget_builds)}; runOnlyForDeploymentPostprocessing = 0;')
     widget_frameworks=obj('widget_frameworks','isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;')
-    widget_strings_build=obj('wbuild_strings',f'isa = PBXBuildFile; fileRef = {strings};')
+    widget_strings_build=obj('wbuild_strings',f'isa = PBXBuildFile; fileRef = {refs["Localizable.xcstrings"]};')
     widget_resources=obj('widget_resources',f'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = {arr([widget_strings_build])}; runOnlyForDeploymentPostprocessing = 0;')
     wconfigs=[]
     for conf in ('Debug','Release'):
@@ -140,5 +130,8 @@ all_targets=[target]+([widget_target] if widget_target else [])
 objects[project_id]=f'isa = PBXProject; attributes = {{ LastUpgradeCheck = 1600; TargetAttributes = {{ {target} = {{ SystemCapabilities = {{ com.apple.BackgroundModes = {{ enabled = 1; }}; }}; }}; }}; }}; buildConfigurationList = {pcl}; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en,Base,es,fr,de,it,"pt-BR",ja,ko,"zh-Hans","zh-Hant"); mainGroup = {rootgroup}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; targets = {arr(all_targets)};'
 
 folder=ROOT/'Still.xcodeproj';folder.mkdir(exist_ok=True)
-(folder/'project.pbxproj').write_text('// !$*UTF8*$!\n{ archiveVersion = 1; classes = {}; objectVersion = 56; objects = {\n'+'\n'.join(f'{key} = {{ {val} }};' for key,val in objects.items())+f'\n}}; rootObject = {project_id}; }}\n')
-print('Generated Still.xcodeproj')
+pbxproj=folder/'project.pbxproj'
+content='// !$*UTF8*$!\n{ archiveVersion = 1; classes = {}; objectVersion = 56; objects = {\n'+'\n'.join(f'{key} = {{ {val} }};' for key,val in objects.items())+f'\n}}; rootObject = {project_id}; }}\n'
+if not pbxproj.is_file() or pbxproj.read_text()!=content:
+    pbxproj.write_text(content)
+    print('Generated Still.xcodeproj')

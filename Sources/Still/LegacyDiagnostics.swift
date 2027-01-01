@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import NoiseDSP
 
 // Legacy settings/migration types retained for byte-preserving upgrade from
 // older UserDefaults blobs (`still.settings`, `still.product.v1`) and standalone diagnostics.
@@ -7,22 +8,11 @@ import Foundation
 enum SoundPreset: Int, Codable, CaseIterable, Identifiable {
     case white, pink, brown
     var id: Self { self }
-    var name: String { ["White", "Pink", "Brownian noise"][rawValue] }
-    var detail: String { ["Airy & bright", "Soft & balanced", "Deep & warm"][rawValue] }
-
-    var layers: [(texture: Int, color: Float, level: Double)] {
-        switch self {
-        case .white: return [(0, 0, 0.72), (0, 0.18, 0.62), (2, 0.5, 0.18), (1, 0.7, 0.12)]
-        case .pink: return [(0, 0.9, 0.70), (0, 1.1, 0.65), (2, 1, 0.16), (1, 1.2, 0.20)]
-        case .brown: return [(0, 1.8, 0.75), (0, 2, 0.65), (1, 1.8, 0.22), (2, 1.7, 0.08)]
-        }
-    }
 }
 
 enum SoundMovement: String, Codable, CaseIterable, Identifiable {
     case still, flow, swirl
     var id: Self { self }
-    var name: String { rawValue.capitalized }
 }
 
 struct ProductPreferences: Codable {
@@ -71,8 +61,6 @@ struct ListeningSettings: Codable {
     var spatialEnabled: Bool? = false
     var directionMotion: Bool? = true
     var roomAmbience: Bool? = false
-    var sixDirectionHeadphones: Bool? = false
-    var spatialRevision: Int? = 3
     var spatialSources: [SpatialSource]? = SpatialSource.defaults
     var volume = 0.35
     var color = 1.0
@@ -137,10 +125,6 @@ extension AudioModel {
         return "\(Int(sampleRate)) Hz render · \(Int(hardware.sampleRate)) Hz / \(hardware.channelCount) device channels"
     }
 
-    var spatialOutputStatus: String {
-        "\(outputDeviceName) · \(spatialPlaybackLabel)"
-    }
-
     func chooseColor(_ index: Int) {
         var updated = settings
         updated.texture = 0
@@ -168,23 +152,11 @@ extension AudioModel {
         settings = updated
     }
 
-    func setSpatialConfiguration(_ index: Int, _ value: SpatialSource) {
-        var configurations = settings.spatialSources ?? SpatialSource.defaults
-        configurations[index] = value
-        settings.spatialSources = configurations
-    }
-
     func checkDirection(_ index: Int?) {
         guard settings.spatialEnabled == true,
               index == nil || (0..<SpatialSource.count).contains(index!) else { return }
         directionCheck = index
         if index != nil && !playing { play() } else { send() }
-    }
-
-    func setSpatialEnabled(_ enabled: Bool) {
-        directionCheck = nil
-        settings.spatialEnabled = enabled
-        rebuildIfNeeded()
     }
 
     // Exercise variable emitter counts and custom recipes in offline tests.
@@ -232,6 +204,95 @@ extension AudioModel {
     func finishOffline() {
         playing = false
         tearDown()
+    }
+}
+#endif
+
+#if AUDIO_TESTING
+// Bounds are compiled configurations. Radius ranges describe uniform volume/area;
+// equal radii describe a shell. Azimuth runs clockwise from Apple's -Z forward.
+enum SourceRegion {
+    case rectilinear(x: ClosedRange<Double>, y: ClosedRange<Double>, z: ClosedRange<Double>)
+    case cylindrical(radius: ClosedRange<Double>, azimuth: ClosedRange<Double>, height: ClosedRange<Double>)
+    case spherical(radius: ClosedRange<Double>, azimuth: ClosedRange<Double>, elevation: ClosedRange<Double>)
+
+    func point(u: Double, v: Double, w: Double) -> AVAudio3DPoint {
+        precondition([u, v, w].allSatisfy { $0.isFinite && (0...1).contains($0) })
+        func lerp(_ bounds: ClosedRange<Double>, _ t: Double) -> Double {
+            precondition(bounds.lowerBound.isFinite && bounds.upperBound.isFinite)
+            return bounds.lowerBound + (bounds.upperBound - bounds.lowerBound) * t
+        }
+        switch self {
+        case let .rectilinear(x, y, z):
+            return AVAudio3DPoint(x: Float(lerp(x, u)), y: Float(lerp(y, v)), z: Float(lerp(z, w)))
+        case let .cylindrical(radius, azimuth, height):
+            precondition(radius.lowerBound > 0)
+            let r = sqrt(lerp(pow(radius.lowerBound, 2)...pow(radius.upperBound, 2), v))
+            let a = lerp(azimuth, u) * .pi / 180
+            return AVAudio3DPoint(x: Float(r * sin(a)), y: Float(lerp(height, w)), z: Float(-r * cos(a)))
+        case let .spherical(radius, azimuth, elevation):
+            precondition(radius.lowerBound > 0 && elevation.lowerBound >= -90 && elevation.upperBound <= 90)
+            let r = pow(lerp(pow(radius.lowerBound, 3)...pow(radius.upperBound, 3), v), 1.0 / 3.0)
+            let a = lerp(azimuth, u) * .pi / 180
+            let sine = lerp(sin(elevation.lowerBound * .pi / 180)...sin(elevation.upperBound * .pi / 180), w)
+            let horizontal = r * sqrt(max(0, 1 - sine * sine))
+            return AVAudio3DPoint(x: Float(horizontal * sin(a)), y: Float(r * sine), z: Float(-horizontal * cos(a)))
+        }
+    }
+}
+
+// Per-layer spatial recipe retained for custom diagnostic/test emitter pools.
+struct LayerRecipe {
+    enum AzimuthPlacement {
+        case centered(offset: Double = 0)
+        case spanEndpoints
+    }
+
+    var generator: NoiseLayer
+    var region: SourceRegion
+    var emitterCount: Int = 4
+    var level: Double
+    var trimDB: Double = 0
+    var placement: AzimuthPlacement = .centered()
+    var stratificationShift: Int = 0
+    var motion: (Int) -> EmitterMotion = { _ in .still }
+
+    func compile() -> [SceneEmitter] {
+        precondition(emitterCount > 0)
+        let normalizationScale = generator.excitation == 2 ? Double(emitterCount) : sqrt(Double(emitterCount))
+        let perEmitterLevel = max(1e-4, level / normalizationScale)
+        let levelDB = 20 * log10(perEmitterLevel)
+
+        return (0..<emitterCount).map { index in
+            var layerGen = generator
+            layerGen.presentationDB = min(24, max(-60, layerGen.presentationDB + trimDB + levelDB))
+            layerGen.driverSeed = UInt64(2026 + index * 7919)
+
+            let u: Double
+            switch placement {
+            case let .centered(offset):
+                let shifted = (Double(index) + 0.5 + offset).truncatingRemainder(dividingBy: Double(emitterCount))
+                u = (shifted < 0 ? shifted + Double(emitterCount) : shifted) / Double(emitterCount)
+            case .spanEndpoints:
+                u = emitterCount == 1 ? 0.5 : Double(index) / Double(emitterCount - 1)
+            }
+
+            let vOrder = [1, 3, 0, 2]
+            let wOrder = [0, 2, 3, 1]
+            let v: Double
+            let w: Double
+            if emitterCount == 4 && stratificationShift == 0 {
+                v = Double(vOrder[index]) / 3.0
+                w = Double(wOrder[index]) / 3.0
+            } else {
+                let shifted = index + stratificationShift
+                v = (Double((shifted * 3 + 1) % max(1, emitterCount)) + 0.5) / Double(emitterCount)
+                w = (Double((shifted * 5 + 2) % max(1, emitterCount)) + 0.5) / Double(emitterCount)
+            }
+
+            let pos = region.point(u: u, v: v, w: w)
+            return SceneEmitter(generator: layerGen, position: pos, level: perEmitterLevel, motion: motion(index))
+        }
     }
 }
 #endif

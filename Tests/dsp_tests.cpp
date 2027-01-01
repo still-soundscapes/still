@@ -17,11 +17,7 @@ void sceneTests() {
  std::vector<float> a(n),b(n);
  auto p=params(0);p.volume=1;
  for(double sr:{44100.,48000.,96000.}) {
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-  const int excitationCount = 7;
-#else
   const int excitationCount = 3;
-#endif
   for(int excitation=0;excitation<excitationCount;excitation++) {
    NoiseLayer layer{};
    layer.excitation=excitation;layer.exponent=1.4;layer.lowHz=20;layer.highHz=12000;
@@ -632,53 +628,6 @@ int main(){
   double ll=0,rr=0,lr=0;for(int i=0;i<N;i++){ll+=l[i]*l[i];rr+=r[i]*r[i];lr+=l[i]*r[i];}
   double correlation=lr/sqrt(ll*rr);assert(std::abs(correlation-cos(width*pi/2))<.025);if(width==0)assert(l==r);noise_destroy(d);
  }
- // Each horizontal position must have a unique channel-gain pattern,
- // with identical total signal power and no bass-only LFE content.
- std::vector<std::vector<double>> patterns;
- for(int direction=0;direction<6;direction++) {
-  auto d=noise_create(48000,42);auto sp=params(0);sp.motion=0;sp.width=0;noise_submit(d,sp);
-  std::vector<std::vector<float>> channels(8,std::vector<float>(N));
-  noise_render_surround(d,channels[0].data(),channels[1].data(),channels[2].data(),channels[3].data(),channels[4].data(),channels[5].data(),channels[6].data(),channels[7].data(),N,direction);
-  std::vector<double> power(8,0);double total=0;
-  for(int c=0;c<8;c++){for(float v:channels[c])power[c]+=v*v;total+=power[c];}
-  assert(total>0 && power[3]==0);
-  for(auto &v:power)v/=total;
-  // Side and rear checks must address their own channel without bleed.
-  const int isolatedChannel[6]={4,5,2,-1,6,7};
-  if(isolatedChannel[direction]>=0) {
-   for(int c=0;c<8;c++) assert(std::abs(power[c]-(c==isolatedChannel[direction]?1.0:0.0))<1e-10);
-  } else {
-   assert(std::abs(power[6]-.5)<1e-10 && std::abs(power[7]-.5)<1e-10);
-  }
-  for(const auto &prior:patterns){double delta=0;for(int c=0;c<8;c++)delta+=std::abs(prior[c]-power[c]);assert(delta>.1);}
-  patterns.push_back(power);noise_destroy(d);
- }
- std::cout<<"PASS six distinct horizontal surround positions and silent LFE\n";
- // Retain regression coverage for the legacy channel-bed utility, including
- // front/rear isolation. The legacy horizontal renderer is tested above.
- double referencePower=0;
- for(int direction=0;direction<8;direction++) {
-  auto d=noise_create(48000,42);auto sp=params(0);sp.motion=0;sp.width=0;noise_submit(d,sp);
-  std::vector<std::vector<float>> channels(10,std::vector<float>(N));
-  noise_render_spatial(d,channels[0].data(),channels[1].data(),channels[2].data(),channels[3].data(),channels[4].data(),channels[5].data(),channels[6].data(),channels[7].data(),channels[8].data(),channels[9].data(),N,direction);
-  std::vector<double> power(10,0);double total=0;
-  for(int c=0;c<10;c++){for(float v:channels[c]){assert(std::isfinite(v));power[c]+=v*v;}total+=power[c];}
-  assert(total>0 && power[3]==0);
-  if(direction==0)referencePower=total;
-  assert(std::abs(total/referencePower-1)<1e-6);
-  const int channel[8]={0,1,2,-1,8,9,6,7};
-  for(int c=0;c<10;c++) {
-   double expected=channel[direction]<0 ? ((c==6||c==7)?.5:0) : (c==channel[direction]?1:0);
-   assert(std::abs(power[c]/total-expected)<1e-6);
-  }
-  // Movement remains finite, keeps LFE silent and retains height energy.
-  sp.motion=1;noise_submit(d,sp);
-  noise_render_spatial(d,channels[0].data(),channels[1].data(),channels[2].data(),channels[3].data(),channels[4].data(),channels[5].data(),channels[6].data(),channels[7].data(),channels[8].data(),channels[9].data(),N,direction);
-  for(int c=0;c<10;c++)for(float v:channels[c])assert(std::isfinite(v)&&std::abs(v)<=.95);
-  for(float v:channels[3])assert(v==0);
-  noise_destroy(d);
- }
- std::cout<<"PASS legacy bed utility: eight isolated positions, equal power, full-range top/bottom, silent LFE and stable movement\n";
  auto stable=noise_create(48000,45);
  // Diagnostic noise_submit must reject non-finite or out-of-range parameters, and null renders must not crash.
  {
@@ -700,21 +649,6 @@ int main(){
   std::fill(zr.begin(), zr.end(), 1.0f);
   noise_render(stable, nullptr, zr.data(), 16);
   for(int i=0;i<16;i++)assert(zr[i]==0.0f);
-  // Legacy surround/spatial renderers must zero non-null outputs on null dsp or null channel pointer.
-  {
-   std::vector<std::vector<float>> ch8(8, std::vector<float>(16, 1.0f));
-   noise_render_surround(nullptr, ch8[0].data(), ch8[1].data(), ch8[2].data(), ch8[3].data(), ch8[4].data(), ch8[5].data(), ch8[6].data(), ch8[7].data(), 16, 0);
-   for(int c=0;c<8;c++)for(int i=0;i<16;i++)assert(ch8[c][i]==0.0f);
-   for(int c=0;c<8;c++)std::fill(ch8[c].begin(), ch8[c].end(), 1.0f);
-   noise_render_surround(stable, ch8[0].data(), ch8[1].data(), nullptr, ch8[3].data(), ch8[4].data(), ch8[5].data(), ch8[6].data(), ch8[7].data(), 16, 0);
-   for(int c=0;c<8;c++)if(c!=2)for(int i=0;i<16;i++)assert(ch8[c][i]==0.0f);
-   std::vector<std::vector<float>> ch10(10, std::vector<float>(16, 1.0f));
-   noise_render_spatial(nullptr, ch10[0].data(), ch10[1].data(), ch10[2].data(), ch10[3].data(), ch10[4].data(), ch10[5].data(), ch10[6].data(), ch10[7].data(), ch10[8].data(), ch10[9].data(), 16, 0);
-   for(int c=0;c<10;c++)for(int i=0;i<16;i++)assert(ch10[c][i]==0.0f);
-   for(int c=0;c<10;c++)std::fill(ch10[c].begin(), ch10[c].end(), 1.0f);
-   noise_render_spatial(stable, ch10[0].data(), ch10[1].data(), ch10[2].data(), ch10[3].data(), ch10[4].data(), ch10[5].data(), ch10[6].data(), ch10[7].data(), nullptr, ch10[9].data(), 16, 0);
-   for(int c=0;c<10;c++)if(c!=8)for(int i=0;i<16;i++)assert(ch10[c][i]==0.0f);
-  }
   assert(noise_remaining(nullptr)==-1);
   assert(noise_finished(nullptr)==0);
   assert(noise_timer_revision(nullptr)==0);

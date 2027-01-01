@@ -22,7 +22,7 @@ struct ScenePalette {
     let layer3: Color
     let highlight: Color
     let heroInk: Color
-    let heroSubtleInk: Color
+    var heroSubtleInk: Color
 }
 
 struct AppSurface {
@@ -185,20 +185,9 @@ extension SoundScene {
                 heroSubtleInk: dark ? Color(red: 0.85, green: 0.82, blue: 0.79) : Color(red: 0.19, green: 0.17, blue: 0.15)
             )
         }
-        guard contrast == .increased else { return base }
-        return ScenePalette(
-            accent: base.accent,
-            accentInk: base.accentInk,
-            badgeBackground: base.badgeBackground,
-            heroTop: base.heroTop,
-            heroBottom: base.heroBottom,
-            layer1: base.layer1,
-            layer2: base.layer2,
-            layer3: base.layer3,
-            highlight: base.highlight,
-            heroInk: base.heroInk,
-            heroSubtleInk: base.heroInk
-        )
+        var result = base
+        if contrast == .increased { result.heroSubtleInk = result.heroInk }
+        return result
     }
 }
 
@@ -228,6 +217,7 @@ struct SceneHeroArtwork: View {
     let controls: SceneControls
     let playing: Bool
     var telemetryProvider: () -> NoiseVisualTelemetry = { NoiseVisualTelemetry() }
+    var previewPhase: TimeInterval? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -252,7 +242,9 @@ struct SceneHeroArtwork: View {
     var body: some View {
         let shouldAnimate = playing && !reduceMotion && scenePhase == .active
         Group {
-            if shouldAnimate {
+            if let previewPhase {
+                canvas(phase: previewPhase, telemetry: NoiseVisualTelemetry())
+            } else if shouldAnimate {
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
                     let tel = telemetryProvider()
                     canvas(phase: clock.advance(to: timeline.date, rate: animationRate), telemetry: tel)
@@ -819,12 +811,10 @@ struct SceneHeroArtwork: View {
     }
 }
 
-// Renders and caches square Lock Screen / Control Center artwork matching each scene's Canvas art.
+// Renders square Lock Screen / Control Center artwork matching each scene's Canvas art.
+// Caching is owned by AudioModel.nowPlayingArtworkCache.
 @MainActor enum SceneArtworkRenderer {
-    private static var cache: [SoundScene: MPMediaItemArtwork] = [:]
-
     static func nowPlayingArtwork(for scene: SoundScene) -> MPMediaItemArtwork? {
-        if let existing = cache[scene] { return existing }
         let palette = scene.palette(for: .dark)
         let tile = ZStack {
             SceneHeroArtwork(scene: scene, controls: SceneControls(), playing: false)
@@ -852,7 +842,6 @@ struct SceneHeroArtwork: View {
         let size = CGSize(width: cgImage.width, height: cgImage.height)
         let artwork = makeArtwork(cgImage: cgImage, size: size)
         #endif
-        cache[scene] = artwork
         return artwork
     }
 

@@ -308,6 +308,49 @@ class SigningTests(unittest.TestCase):
                  self.assertRaises(subprocess.CalledProcessError):
                 m.check_bundle(bundle, spatial=False)
 
+    def test_simulator_script_refreshes_stale_project_preserving_release_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for name in ('generate_project.py', 'run-simulator.sh', 'macOS-Info.plist', 'iOS-Info.plist', 'Localizable.xcstrings'):
+                shutil.copy(ROOT / name, folder / name)
+            (folder / 'Sources').mkdir()
+            (folder / 'Sources/App.swift').write_text('import Foundation\n')
+            (folder / 'Sources/Removed.swift').write_text('let obsolete = 1\n')
+            subprocess.run(
+                [sys.executable, str(folder / 'generate_project.py'),
+                 '--spatial-capabilities', '--bundle-id', 'com.example.still', '--team-id', TEAM, '--build-number', '42'],
+                check=True, capture_output=True
+            )
+            pbx = folder / 'Still.xcodeproj/project.pbxproj'
+            plist_old = (folder / 'macOS-Info.plist').stat().st_mtime - 120
+            os.utime(folder / 'macOS-Info.plist', (plist_old, plist_old))
+            pbx_old = pbx.stat().st_mtime - 60
+            os.utime(pbx, (pbx_old, pbx_old))
+            # Delete a source file and add AppShortcuts.xcstrings so refresh must update membership cleanly.
+            (folder / 'Sources/Removed.swift').unlink()
+            shutil.copy(ROOT / 'AppShortcuts.xcstrings', folder / 'AppShortcuts.xcstrings')
+            bin_dir = folder / 'bin'; bin_dir.mkdir()
+            stub = bin_dir / 'xcodebuild'
+            stub.write_text('#!/bin/sh\nexit 0\n')
+            stub.chmod(0o700)
+            env = dict(os.environ, PATH=str(bin_dir) + ':' + os.environ['PATH'])
+            res = subprocess.run(['bash', str(folder / 'run-simulator.sh'), '--build-only'],
+                                 cwd=folder, env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            text = pbx.read_text()
+            self.assertIn('AppShortcuts.xcstrings', text)
+            self.assertNotIn('Removed.swift', text)
+            self.assertIn('STILL_SPATIAL_CAPABILITIES', text)
+            self.assertIn('com.example.still', text)
+            self.assertIn(TEAM, text)
+            self.assertIn('CURRENT_PROJECT_VERSION = "42";', text)
+            # Removing AppShortcuts.xcstrings must drop it on the next run too.
+            (folder / 'AppShortcuts.xcstrings').unlink()
+            res2 = subprocess.run(['bash', str(folder / 'run-simulator.sh'), '--build-only'],
+                                  cwd=folder, env=env, capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+            self.assertNotIn('AppShortcuts.xcstrings', pbx.read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

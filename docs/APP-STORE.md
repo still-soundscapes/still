@@ -46,25 +46,35 @@ Ready-to-paste metadata and checklist for shipping **Still** as a **$0.99 Univer
 > • Optional Head Tracking switch — keep it on while working, switch it off in one tap when lying down.
 > • Automates with iOS Sleep Focus and Siri, toggles from Control Center, and streams to HomePod via AirPlay.
 > • Pay $0.99 once for iPhone and iPad. Everything works offline with no account and no subscription.
+> • Requires iOS 18 or later for Head Tracking and Control Center.
 
 ### Keywords (≤ 100 chars)
 > `white noise,brown noise,spatial audio,3d audio,ambient,sleep sounds,rain,focus,relax,head tracking`
 
 ### App Review Notes
-> Still generates all eight soundscapes live offline using AVAudioEngine and AVAudioEnvironmentNode. No login, network access, or microphone permission is used. Background audio (`audio`) supports sleep-timer playback while locked; `com.apple.developer.spatial-audio.profile-access` and `com.apple.developer.coremotion.head-pose` support Personalized Spatial Audio and optional listener head tracking on compatible headphones.
+> Still generates all eight soundscapes live offline using AVAudioEngine and AVAudioEnvironmentNode. No login, network access, or microphone permission is used.
+> - **Background audio (`audio`):** Supports continuous sleep-timer playback while the screen is locked. To test, select a soundscape, choose a 15-minute timer, tap Play, and lock the device — audio continues and fades to silence when the timer finishes.
+> - **`AVGameBypassSystemSpatialAudio`:** Set in `iOS-Info.plist` so Apple's `AVAudioEnvironmentNode` renders the twelve procedural 3D point sources directly without system-wide game spatial-audio overrides or unintended stereo collapse on headphones.
+> - **Spatial Audio & Head Tracking (iOS 18+):** `com.apple.developer.spatial-audio.profile-access` and `com.apple.developer.coremotion.head-pose` support Personalized Spatial Audio and the optional Head Tracking toggle when compatible AirPods are connected.
+> - **Control Center toggle (iOS 18+):** Swipe down Control Center → **+** → **Add a Control** → search **Still**, then tap to start or pause playback.
 
 ---
 
 ## 3. Archiving & Uploading to App Store Connect (Xcode)
-1. Regenerate the spatial-enabled Xcode project:
+1. Bump `CFBundleVersion` in `macOS-Info.plist` (shared by both iOS and macOS targets; App Store Connect rejects duplicate build numbers).
+2. Regenerate the spatial-enabled Xcode project with your Team ID and bundle identifier:
    ```bash
-   python3 generate_project.py --spatial-capabilities
+   python3 generate_project.py --spatial-capabilities --bundle-id com.stevenhay.still --team-id <YOUR_TEAM_ID>
    open Still.xcodeproj
    ```
-2. Select the **Still** target → **Signing & Capabilities**: confirm your Team and Bundle Identifier (`com.stevenhay.still`).
-3. Select **Any iOS Device (arm64)** as the destination, then choose **Product → Archive**.
-4. In **Xcode → Window → Organizer**, select the archive and click **Distribute App → App Store Connect → Upload**.
-5. Upload the ready-sized App Store screenshots (`hasAlpha: no`):
+3. Confirm both **Still** and **StillWidgets** show your Team and `com.stevenhay.still` / `com.stevenhay.still.widgets` under **Signing & Capabilities**.
+4. Select **Any iOS Device (arm64)** as the destination, then choose **Product → Archive**.
+5. Verify signing and entitlements on the archived `.app` before upload:
+   ```bash
+   python3 Tests/check_spatial_signing.py /path/to/Still.xcarchive/Products/Applications/Still.app
+   ```
+6. In **Xcode → Window → Organizer**, select the archive and click **Distribute App → App Store Connect → Upload**.
+7. Upload the ready-sized App Store screenshots (`hasAlpha: no`):
    - **iPhone 6.9" (`1320×2868`)**: `../appstore-screenshots/iphone-6.9/`
    - **iPhone 6.3" (`1206×2622`)**: `../appstore-screenshots/iphone-6.3/`
    - **iPad 13" (`2064×2752`)**: `../appstore-screenshots/ipad-13/`

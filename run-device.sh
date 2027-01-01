@@ -15,22 +15,21 @@ fi
 device_id="$1"
 team_id="$2"
 bundle_id="$3"
+gen_args=(--bundle-id "$bundle_id" --team-id "$team_id")
+check_args=(build/device/Build/Products/Release-iphoneos/Still.app)
 if [ "${4:-}" = '--spatial-capabilities' ]; then
-    python3 generate_project.py --spatial-capabilities
+    gen_args+=(--spatial-capabilities)
 else
-    python3 generate_project.py
+    check_args+=(--basic)
 fi
+python3 generate_project.py "${gen_args[@]}"
 mkdir -p build/device
 xcodebuild -project Still.xcodeproj -scheme Still -configuration Release \
     -destination "id=$device_id" -derivedDataPath build/device \
     -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
     "DEVELOPMENT_TEAM=$team_id" "STILL_APP_BUNDLE_IDENTIFIER=$bundle_id" \
     build 2>&1 | tee build/device/build.log
-if [ "${4:-}" = '--spatial-capabilities' ]; then
-    python3 Tests/check_spatial_signing.py build/device/Build/Products/Release-iphoneos/Still.app
-else
-    python3 Tests/check_spatial_signing.py build/device/Build/Products/Release-iphoneos/Still.app --basic
-fi
+python3 Tests/check_spatial_signing.py "${check_args[@]}"
 xcrun devicectl device install app --device "$device_id" \
     build/device/Build/Products/Release-iphoneos/Still.app --timeout 120
 xcrun devicectl device process launch --device "$device_id" "$bundle_id" --timeout 30

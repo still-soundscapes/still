@@ -4,6 +4,27 @@ import AVKit
 import UIKit
 #endif
 
+struct HeroScrim: View {
+    let color: Color
+    let contrast: ColorSchemeContrast
+
+    var body: some View {
+        EllipticalGradient(
+            stops: [
+                .init(color: color.opacity(contrast == .increased ? 0.90 : 0.72), location: 0.0),
+                .init(color: color.opacity(contrast == .increased ? 0.65 : 0.42), location: 0.50),
+                .init(color: color.opacity(0.0), location: 1.0)
+            ],
+            center: .center,
+            startRadiusFraction: 0.0,
+            endRadiusFraction: 0.50
+        )
+        .padding(.horizontal, -44)
+        .padding(.vertical, -28)
+        .allowsHitTesting(false)
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var model: AudioModel
     @Environment(\.colorScheme) private var colorScheme
@@ -65,26 +86,29 @@ struct ContentView: View {
 
     // MARK: - Header
 
+    private var headerTitle: some View {
+        Text(verbatim: "still")
+            .font(.system(.title, design: .serif).weight(.medium))
+            .tracking(-0.4)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var headerTagline: some View {
+        Text("Some space for yourself.")
+            .font(.caption)
+            .foregroundStyle(surface.secondaryInk)
+    }
+
     private var header: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(verbatim: "still")
-                    .font(.system(.title, design: .serif).weight(.medium))
-                    .tracking(-0.4)
-                    .accessibilityAddTraits(.isHeader)
+                headerTitle
                 Spacer(minLength: 12)
-                Text("Some space for yourself.")
-                    .font(.caption)
-                    .foregroundStyle(surface.secondaryInk)
+                headerTagline
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: "still")
-                    .font(.system(.title, design: .serif).weight(.medium))
-                    .tracking(-0.4)
-                    .accessibilityAddTraits(.isHeader)
-                Text("Some space for yourself.")
-                    .font(.caption)
-                    .foregroundStyle(surface.secondaryInk)
+                headerTitle
+                headerTagline
             }
         }
     }
@@ -106,21 +130,7 @@ struct ContentView: View {
             .multilineTextAlignment(.center)
             .padding(.horizontal, 24)
             .padding(.vertical, 12)
-            .background {
-                EllipticalGradient(
-                    stops: [
-                        .init(color: palette.heroTop.opacity(contrast == .increased ? 0.90 : 0.72), location: 0.0),
-                        .init(color: palette.heroTop.opacity(contrast == .increased ? 0.65 : 0.42), location: 0.50),
-                        .init(color: palette.heroTop.opacity(0.0), location: 1.0)
-                    ],
-                    center: .center,
-                    startRadiusFraction: 0.0,
-                    endRadiusFraction: 0.50
-                )
-                .padding(.horizontal, -44)
-                .padding(.vertical, -28)
-                .allowsHitTesting(false)
-            }
+            .background { HeroScrim(color: palette.heroTop, contrast: contrast) }
             .padding(.bottom, liftTitle ? 18 : 0)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
@@ -137,24 +147,12 @@ struct ContentView: View {
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
-                    playButton
-                    #if os(iOS)
-                    AirPlayRouteButton(tint: surface.secondaryInk, activeTint: palette.accent)
-                        .frame(width: 44, height: 44)
-                        .background(surface.selectedRow, in: Circle())
-                    #endif
+                    playDockControls
                     Spacer(minLength: 8)
                     playbackStatus(alignment: .trailing)
                 }
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
-                        playButton
-                        #if os(iOS)
-                        AirPlayRouteButton(tint: surface.secondaryInk, activeTint: palette.accent)
-                            .frame(width: 44, height: 44)
-                            .background(surface.selectedRow, in: Circle())
-                        #endif
-                    }
+                    playDockControls
                     playbackStatus(alignment: .leading)
                 }
             }
@@ -164,10 +162,23 @@ struct ContentView: View {
             .background(surface.card)
         }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(surface.divider, lineWidth: 1)
-        )
+        .overlay(cardChrome(cornerRadius: 18))
+    }
+
+    private var playDockControls: some View {
+        HStack(spacing: 12) {
+            playButton
+            #if os(iOS)
+            AirPlayRouteButton(tint: surface.secondaryInk, activeTint: palette.accent)
+                .frame(width: 44, height: 44)
+                .background(surface.selectedRow, in: Circle())
+            #endif
+        }
+    }
+
+    private func cardChrome(cornerRadius: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .stroke(surface.divider, lineWidth: 1)
     }
 
     private var playButton: some View {
@@ -224,27 +235,9 @@ struct ContentView: View {
 
     private var tuningPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sceneSlider(
-                descriptor: model.preferences.scene.primaryControl,
-                value: Binding(
-                    get: { model.preferences.activeControls.primary },
-                    set: { model.preferences.activeControls.primary = $0 }
-                )
-            )
-            sceneSlider(
-                descriptor: model.preferences.scene.secondaryControl,
-                value: Binding(
-                    get: { model.preferences.activeControls.secondary },
-                    set: { model.preferences.activeControls.secondary = $0 }
-                )
-            )
-            sceneSlider(
-                descriptor: model.preferences.scene.tertiaryControl,
-                value: Binding(
-                    get: { model.preferences.activeControls.tertiary },
-                    set: { model.preferences.activeControls.tertiary = $0 }
-                )
-            )
+            sceneSlider(descriptor: model.preferences.scene.primaryControl, value: $model.preferences.activeControls.primary)
+            sceneSlider(descriptor: model.preferences.scene.secondaryControl, value: $model.preferences.activeControls.secondary)
+            sceneSlider(descriptor: model.preferences.scene.tertiaryControl, value: $model.preferences.activeControls.tertiary)
 
             Divider().overlay(surface.divider)
 
@@ -294,32 +287,25 @@ struct ContentView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(surface.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(surface.divider, lineWidth: 1)
-        )
+        .overlay(cardChrome(cornerRadius: 16))
     }
 
     private func sceneSlider(descriptor: ControlDescriptor, value: Binding<Double>) -> some View {
         let rangeSubtitle = descriptor.detentLabels.isEmpty
             ? "\(descriptor.lowLabel) · \(descriptor.highLabel)"
             : descriptor.detentLabels.joined(separator: " · ")
+        let labelView = Text(descriptor.label).font(.subheadline.weight(.medium))
+        let subtitleView = Text(rangeSubtitle).font(.caption).foregroundStyle(surface.secondaryInk)
         return VStack(alignment: .leading, spacing: 2) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(descriptor.label)
-                        .font(.subheadline.weight(.medium))
+                    labelView
                     Spacer(minLength: 12)
-                    Text(rangeSubtitle)
-                        .font(.caption)
-                        .foregroundStyle(surface.secondaryInk)
+                    subtitleView
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(descriptor.label)
-                        .font(.subheadline.weight(.medium))
-                    Text(rangeSubtitle)
-                        .font(.caption)
-                        .foregroundStyle(surface.secondaryInk)
+                    labelView
+                    subtitleView
                 }
             }
             .accessibilityHidden(true)

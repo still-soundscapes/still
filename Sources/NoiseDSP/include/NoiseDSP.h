@@ -21,10 +21,6 @@ typedef struct {
 //   0 = continuous noise
 //   1 = enveloped noise/tonal events
 //   2 = coherent tone
-//   3 = SDT micro-fracture clusters (diagnostics)
-//   4 = larger SDT fractures with experimental pressure transient (diagnostics)
-//   5 = recorded mono snaps/crackles (diagnostics)
-//   6 = recorded mono deeper pops (diagnostics)
 // regularity: 0 = exponential intervals, 1 = periodic; intermediate values blend them.
 // period = 0 disables the shared variable-arrival driver. Delay binds foam to its crest.
 // loudnessMode: 0 = unweighted unit RMS (default), 1 = A-weighted perceptual loudness.
@@ -54,17 +50,6 @@ NoiseDSP *noise_create(double sampleRate, uint64_t seed);
 void noise_destroy(NoiseDSP *dsp);
 int noise_submit(NoiseDSP *dsp, NoiseParameters params);
 void noise_render(NoiseDSP *dsp, float *left, float *right, uint32_t frames);
-void noise_render_surround(
-    NoiseDSP *dsp,
-    float *l, float *r, float *c, float *lfe,
-    float *ls, float *rs, float *lb, float *rb,
-    uint32_t frames, int direction);
-void noise_render_spatial(
-    NoiseDSP *dsp,
-    float *l, float *r, float *c, float *lfe,
-    float *ls, float *rs, float *lb, float *rb,
-    float *up, float *down,
-    uint32_t frames, int direction);
 double noise_remaining(NoiseDSP *dsp);
 // Stop rendering before pairing revision with remaining time for a rebuild snapshot.
 uint32_t noise_timer_revision(NoiseDSP *dsp);

@@ -1,8 +1,4 @@
 #include "NoiseDSP.h"
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-#include "SDTFire.h"
-#include "SampleFire.h"
-#endif
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -200,13 +196,8 @@ static bool validLayer(const NoiseLayer &p) {
                      p.spectralDriftRate, p.spectralDriftOctaves}) {
         if (!std::isfinite(v)) return false;
     }
-    const bool needsEvents = p.excitation == 1 || p.excitation >= 3;
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-    const int maxExcitation = 6;
-#else
-    const int maxExcitation = 2;
-#endif
-    return p.excitation >= 0 && p.excitation <= maxExcitation &&
+    const bool needsEvents = p.excitation == 1;
+    return p.excitation >= 0 && p.excitation <= 2 &&
         (p.loudnessMode == 0 || p.loudnessMode == 1) &&
         p.spectralDriftRate >= 0 && p.spectralDriftRate <= 5 &&
         p.spectralDriftOctaves >= 0 && p.spectralDriftOctaves <= 2 &&
@@ -235,24 +226,11 @@ struct PreparedLayer {
     NoiseLayer config{};
     double poles[16]{}, zeros[16]{};
     double gain = 1, presentationGain = 1;
-    Filter hp, lp, antialias[4];
-    double physicalRatio = 1;
+    Filter hp, lp;
 
     void prepare(NoiseLayer p, double fs) {
         config = p;
         presentationGain = std::pow(10.0, p.presentationDB / 20.0);
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-        if (p.excitation >= 5) return; // Recorded mono buffers already contain their spectra/tails.
-        if (p.excitation >= 3) {
-            physicalRatio = sdt_fire::internalRate / fs;
-            hp.set(1, 20, 0, sdt_fire::internalRate);
-            for (int i = 0; i < 4; i++) {
-                antialias[i].set(0, std::min(6000.0, fs * 0.25), 0, sdt_fire::internalRate,
-                                 1.0 / (2 * std::cos((2 * i + 1) * pi / 16)));
-            }
-            return;
-        }
-#endif
         hp.set(1, p.lowHz, 0, fs);
         lp.set(0, p.highHz, 0, fs);
         double ratio = std::pow(100000.0 / 2.0, 1.0 / 16.0);
@@ -290,12 +268,6 @@ static double envelope(double age, double rise, double fall) {
 }
 
 struct LayerState {
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-    static constexpr size_t maxSampleGroupCount =
-        sample_fire::crackleCount > sample_fire::popCount
-            ? sample_fire::crackleCount
-            : sample_fire::popCount;
-#endif
 
     PreparedLayer prepared{};
     uint64_t detail[4]{}, events[4]{}, driftRng[4]{};
@@ -304,17 +276,10 @@ struct LayerState {
     double nextSpectralEvent = 0, driftTarget = 0, driftStage = 0, driftCurrent = 0;
     double driftTau = 2.5, driftAlpha = 0, driftGain = 1.0;
     uint32_t driftTick = 0;
-    double physicalPhase = 0, physicalPrevious = 0, physicalCurrent = 0;
     int64_t waveSlot = -1;
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-    int sampleBag[maxSampleGroupCount]{};
-    int samplesLeft = 0, lastSample = -1;
-#endif
 
     struct Voice {
         double start = -100, duration = 0, amplitude = 0;
-        int variant = 0;
-        size_t frame = 0;
     } voices[8];
 
     double waves[4]{-100, -100, -100, -100};
@@ -322,7 +287,6 @@ struct LayerState {
     void init(const PreparedLayer &p, uint64_t seed) {
         *this = LayerState{};
         prepared = p;
-        physicalPhase = -p.physicalRatio;
         noise_seed(detail, seed);
         noise_seed(events, seed ^ 0xa63d2bULL);
         noise_seed(driftRng, seed ^ 0x51c9a7ULL);
@@ -337,15 +301,7 @@ struct LayerState {
         }
     }
 
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-    double run(double fs, double timeline, sdt_fire::Bank &fire, const sample_fire::Bank &samples) {
-        return run(fs, timeline, &fire, &samples) * prepared.presentationGain;
-    }
-
-    double run(double fs, double timeline, sdt_fire::Bank *fire, const sample_fire::Bank *samples) {
-#else
     double run(double fs, double timeline) {
-#endif
         const auto &p = prepared.config;
         double activity = 1;
         if (p.period > 0) {
@@ -368,83 +324,6 @@ struct LayerState {
             activity = std::min(1.0, activity);
         }
 
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-        if (p.excitation >= 5) {
-            if (!samples) {
-                clock += 1 / fs;
-                return 0;
-            }
-            if (clock >= nextEvent) {
-                for (auto &v : voices) {
-                    if (clock >= v.start + v.duration) {
-                        // Keep event RNG consumption/rates independent of library selection.
-                        (void)unit(events);
-                        const double amplitude = 1 - p.variation * unit(events);
-                        const int count = int(p.excitation == 5 ? sample_fire::crackleCount : sample_fire::popCount);
-                        const int offset = p.excitation == 5 ? 0 : int(sample_fire::crackleCount);
-                        if (samplesLeft == 0) {
-                            for (int i = 0; i < count; ++i) sampleBag[i] = offset + i;
-                            for (int i = count - 1; i > 0; --i) {
-                                std::swap(sampleBag[i], sampleBag[std::min(i, int(unit(detail) * (i + 1)))]);
-                            }
-                            if (sampleBag[count - 1] == lastSample) {
-                                std::swap(sampleBag[count - 1], sampleBag[0]);
-                            }
-                            samplesLeft = count;
-                        }
-                        const int index = sampleBag[--samplesLeft];
-                        lastSample = index;
-                        v = {clock, double(samples->frames(index)) / fs, amplitude, index, 0};
-                        break;
-                    }
-                }
-                const double interval = ((1 - p.regularity) * (-std::log(unit(events))) + p.regularity) / p.eventRate;
-                nextEvent = clock + std::max(1 / fs, interval);
-            }
-            double value = 0;
-            for (auto &v : voices) {
-                if (v.duration > 0 && v.frame < samples->frames(v.variant)) {
-                    value += v.amplitude * samples->at(v.variant, v.frame++);
-                }
-            }
-            clock += 1 / fs;
-            // Fixed listening trims compensate the common .03 DSP gain and recipe levels.
-            return value * (p.excitation == 5 ? 10 : 60) * (p.floor + (1 - p.floor) * activity);
-        }
-
-        if (p.excitation >= 3) {
-            if (!fire) {
-                clock += 1 / fs;
-                return 0;
-            }
-            if (clock >= nextEvent) {
-                for (auto &v : voices) {
-                    if (clock >= v.start + v.duration) {
-                        const double shape = unit(events);
-                        const double amplitude = 1 - p.variation * unit(events);
-                        v = {clock, 0.25, amplitude, std::min(7, int(shape * 8))};
-                        fire->start(int(&v - voices), p.excitation, v.variant, amplitude, noise_rng_next(detail));
-                        break;
-                    }
-                }
-                const double interval = ((1 - p.regularity) * (-std::log(unit(events))) + p.regularity) / p.eventRate;
-                nextEvent = clock + std::max(1 / fs, interval);
-            }
-            // Fixed internal clock keeps fracture randomness independent of the device rate.
-            physicalPhase += prepared.physicalRatio;
-            while (physicalPhase >= 1) {
-                physicalPrevious = physicalCurrent;
-                physicalCurrent = prepared.hp.run(fire->step());
-                for (auto &filter : prepared.antialias) {
-                    physicalCurrent = filter.run(physicalCurrent);
-                }
-                physicalPhase -= 1;
-            }
-            const double value = physicalPrevious + physicalPhase * (physicalCurrent - physicalPrevious);
-            clock += 1 / fs;
-            return value * (p.excitation == 3 ? 27 : 9.5) * (p.floor + (1 - p.floor) * activity);
-        }
-#endif
 
         // Optional Poisson-timed non-repeating spectral wander for continuous noise layers.
         double activeDriftGain = 1.0;
@@ -528,10 +407,6 @@ struct QueuedParameters {
     double gain = 0.22;
     bool isLayer = false;
     PreparedLayer layer{};
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-    sdt_fire::Bank *fire = nullptr;
-    const sample_fire::Bank *samples = nullptr;
-#endif
 };
 
 #ifndef NDEBUG
@@ -564,10 +439,6 @@ struct NoiseDSP {
 #ifndef NDEBUG
     std::atomic<bool> submitting{false};
 #endif
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-    std::unique_ptr<sdt_fire::Bank> fireOwner;
-    std::shared_ptr<const sample_fire::Bank> samplesOwner;
-#endif
 
     // Lock-free SPSC queue and atomic status counters.
     std::atomic<uint32_t> write{0}, read{0}, remain{0}, finished{0}, appliedTimerRevision{0};
@@ -580,10 +451,6 @@ struct NoiseDSP {
     bool layerMode = false, layerReady = false, layerStructuralChanged = true;
     PreparedLayer pendingLayer{};
     LayerState layer{};
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-    sdt_fire::Bank *activeFire = nullptr;
-    const sample_fire::Bank *activeSamples = nullptr;
-#endif
     double layerFade = 0;
     double activePresentationGain = 1, targetPresentationGain = 1;
 
@@ -664,19 +531,6 @@ int noise_submit_layer(NoiseDSP *d, NoiseParameters p, NoiseLayer layer) {
     auto w = d->write.load(std::memory_order_relaxed);
     if (w - d->read.load(std::memory_order_acquire) >= 64) return 0;
 
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-    // Lazily allocate Fire-specific backends on the control thread only when requested.
-    try {
-        if ((layer.excitation == 3 || layer.excitation == 4) && !d->fireOwner) {
-            d->fireOwner = std::make_unique<sdt_fire::Bank>(sdt_fire::internalRate);
-        }
-        if ((layer.excitation == 5 || layer.excitation == 6) && !d->samplesOwner) {
-            d->samplesOwner = sample_fire::prepareBank(d->fs);
-        }
-    } catch (const std::bad_alloc &) {
-        return 0;
-    }
-#endif
 
     // Legacy spectrum/stereo controls do not enter this renderer, even from a foreign caller.
     NoiseParameters controls{};
@@ -701,10 +555,6 @@ int noise_submit_layer(NoiseDSP *d, NoiseParameters p, NoiseLayer layer) {
     q.gain = 0.03;
     q.isLayer = true;
     q.layer = d->cachedLayer;
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-    q.fire = d->fireOwner.get();
-    q.samples = d->samplesOwner.get();
-#endif
     d->queue[w % 64] = q;
     d->write.store(w + 1, std::memory_order_release);
     return 1;
@@ -747,10 +597,6 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
         if (q.isLayer) {
             d->pendingLayer = q.layer;
             drainedLayer = true;
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-            if (q.fire) d->activeFire = q.fire;
-            if (q.samples) d->activeSamples = q.samples;
-#endif
         }
         rd++;
     }
@@ -802,22 +648,14 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
             d->layerFade = std::clamp(d->layerFade + (structuralChanged ? -fadeStep : fadeStep), 0.0, 1.0);
             if (structuralChanged && d->layerFade == 0) {
                 d->layer.init(d->pendingLayer, d->seed);
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-                if (d->activeFire) d->activeFire->reset();
-#endif
                 d->activePresentationGain = d->targetPresentationGain = d->pendingLayer.presentationGain;
                 d->layerReady = true;
                 structuralChanged = false;
                 d->layerStructuralChanged = false;
             }
             const double blend = d->layerFade * d->layerFade * (3 - 2 * d->layerFade);
-#ifdef STILL_ENABLE_LEGACY_FIRE_DIAGNOSTICS
-            const double sample = d->layer.run(d->fs, sampleTime, d->activeFire, d->activeSamples) *
-                d->activePresentationGain * blend;
-#else
             const double sample = d->layer.run(d->fs, sampleTime) *
                 d->activePresentationGain * blend;
-#endif
 
             d->normalizedGain += (d->targetGain - d->normalizedGain) * smooth;
             const float out = float(softLimit(sample * c.volume * d->normalizedGain * d->gate * tf));
@@ -901,111 +739,6 @@ void noise_render(NoiseDSP *d, float *l, float *r, uint32_t frames) {
 
     d->remain.store(d->remaining < 0 ? UINT32_MAX : uint32_t(d->remaining * 10.0), std::memory_order_relaxed);
     d->appliedTimerRevision.store(d->timerRevision, std::memory_order_release);
-}
-
-// Explicit 7.1 bed: L R C LFE Ls Rs Rls Rrs. No allocation or locks.
-// Six distinct horizontal positions; the system owns headphone virtualization.
-void noise_render_surround(
-    NoiseDSP *d,
-    float *l, float *r, float *c, float *lfe,
-    float *ls, float *rs, float *lb, float *rb,
-    uint32_t frames, int direction) {
-    float *channels[8] = {l, r, c, lfe, ls, rs, lb, rb};
-    if (!d || !l || !r || !c || !lfe || !ls || !rs || !lb || !rb) {
-        for (float *ch : channels) {
-            if (ch) std::fill_n(ch, frames, 0.0f);
-        }
-        return;
-    }
-    noise_render(d, l, nullptr, frames);
-    const double base[6] = {-90, 90, 0, 180, -150, 150};
-    // Pan only between neighboring speakers. A stationary rear source must
-    // not leak into the side speaker and blur the side/rear comparison.
-    const double angles[8] = {-150, -90, -30, 0, 30, 90, 150, 210};
-    const int channelsByAngle[8] = {6, 4, 0, 2, 1, 5, 7, 6};
-    auto gainsAt = [&](double time, double *gains) {
-        double azimuth = base[std::clamp(direction, 0, 5)] +
-            d->cur.motion * 17.0 * std::sin(time * 2 * pi / 60.0 + direction * pi / 3.0);
-        while (azimuth < -150) azimuth += 360;
-        while (azimuth >= 210) azimuth -= 360;
-        std::fill(gains, gains + 8, 0.0);
-        for (int k = 0; k < 7; k++) {
-            if (azimuth >= angles[k] && azimuth < angles[k + 1]) {
-                double blend = (azimuth - angles[k]) / (angles[k + 1] - angles[k]);
-                gains[channelsByAngle[k]] = std::cos(blend * pi / 2.0);
-                gains[channelsByAngle[k + 1]] = std::sin(blend * pi / 2.0);
-                break;
-            }
-        }
-    };
-    double start[8], end[8];
-    gainsAt(d->phase - frames / d->fs, start);
-    gainsAt(d->phase, end);
-    for (uint32_t i = 0; i < frames; i++) {
-        float sample = l[i];
-        double blend = double(i) / std::max(1u, frames);
-        for (int k = 0; k < 8; k++) {
-            channels[k][i] = float(sample * (start[k] + (end[k] - start[k]) * blend));
-        }
-    }
-}
-
-// Unified 3D scene. Ten labelled output channels, eight independent emitters.
-// Front corners at ±30° and rear corners at ±150° remain 120° apart.
-void noise_render_spatial(
-    NoiseDSP *d,
-    float *l, float *r, float *c, float *lfe,
-    float *ls, float *rs, float *lb, float *rb,
-    float *up, float *down,
-    uint32_t frames, int direction) {
-    float *channels[10] = {l, r, c, lfe, ls, rs, lb, rb, up, down};
-    if (!d || !l || !r || !c || !lfe || !ls || !rs || !lb || !rb || !up || !down) {
-        for (float *ch : channels) {
-            if (ch) std::fill_n(ch, frames, 0.0f);
-        }
-        return;
-    }
-    noise_render(d, l, nullptr, frames);
-    const double base[8] = {-30, 30, 0, 180, 0, 0, -150, 150};
-    const double angles[8] = {-150, -90, -30, 0, 30, 90, 150, 210};
-    const int indices[8] = {6, 4, 0, 2, 1, 5, 7, 6};
-    direction = std::clamp(direction, 0, 7);
-    auto gainsAt = [&](double time, double *gains) {
-        std::fill(gains, gains + 10, 0.0);
-        double wander = d->cur.motion * std::sin(time * 2 * pi / 60.0 + direction * pi / 3.0);
-        if (direction == 4 || direction == 5) {
-            // Keep moving height sources close to their pole; never fold them flat.
-            double tilt = std::abs(wander) * 0.15;
-            gains[direction == 4 ? 8 : 9] = std::cos(tilt * pi / 2.0);
-            if (wander >= 0) {
-                gains[2] = std::sin(tilt * pi / 2.0);
-            } else {
-                gains[6] = gains[7] = std::sin(tilt * pi / 2.0) / std::sqrt(2.0);
-            }
-            return;
-        }
-        double azimuth = base[direction] + 17.0 * wander;
-        while (azimuth < -150) azimuth += 360;
-        while (azimuth >= 210) azimuth -= 360;
-        for (int k = 0; k < 7; k++) {
-            if (azimuth >= angles[k] && azimuth < angles[k + 1]) {
-                double blend = (azimuth - angles[k]) / (angles[k + 1] - angles[k]);
-                gains[indices[k]] = std::cos(blend * pi / 2.0);
-                gains[indices[k + 1]] = std::sin(blend * pi / 2.0);
-                break;
-            }
-        }
-    };
-    double start[10], end[10];
-    gainsAt(d->phase - frames / d->fs, start);
-    gainsAt(d->phase, end);
-    for (uint32_t i = 0; i < frames; i++) {
-        float sample = l[i];
-        double blend = double(i) / std::max(1u, frames);
-        for (int k = 0; k < 10; k++) {
-            channels[k][i] = float(sample * (start[k] + (end[k] - start[k]) * blend));
-        }
-    }
 }
 
 // ============================================================================

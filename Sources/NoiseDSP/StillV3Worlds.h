@@ -56,27 +56,10 @@ struct RNG {
 
     void reseed(uint64_t seed) {
         has_spare = false;
-        for (int i = 0; i < 4; ++i) {
-            uint64_t z = (seed += 0x9e3779b97f4a7c15ULL);
-            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-            s[i] = z ^ (z >> 31);
-        }
+        noise_seed(s, seed);
     }
 
-    static inline uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
-
-    inline uint64_t next_u64() {
-        uint64_t r = rotl(s[0] + s[3], 23) + s[0];
-        uint64_t t = s[1] << 17;
-        s[2] ^= s[0];
-        s[3] ^= s[1];
-        s[1] ^= s[2];
-        s[0] ^= s[3];
-        s[2] ^= t;
-        s[3] = rotl(s[3], 45);
-        return r;
-    }
+    inline uint64_t next_u64() { return noise_rng_next(s); }
 
     inline double uniform() {
         return (double(next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0);
@@ -119,11 +102,13 @@ struct Biquad {
         return y;
     }
 
+    static std::pair<double, double> cos_alpha(double fc, double q, double fs) {
+        double w = TWO_PI * std::clamp(fc, 5.0, fs * 0.44) / fs;
+        return {std::cos(w), std::sin(w) / (2.0 * std::max(0.1, q))};
+    }
+
     void set_lp(double fc, double q, double fs) {
-        fc = std::clamp(fc, 5.0, fs * 0.44);
-        double w = TWO_PI * fc / fs;
-        double c = std::cos(w), s = std::sin(w);
-        double alpha = s / (2.0 * std::max(0.1, q));
+        const auto [c, alpha] = cos_alpha(fc, q, fs);
         double a0 = 1.0 + alpha;
         b0 = (1.0 - c) * 0.5 / a0;
         b1 = (1.0 - c) / a0;
@@ -133,10 +118,7 @@ struct Biquad {
     }
 
     void set_hp(double fc, double q, double fs) {
-        fc = std::clamp(fc, 5.0, fs * 0.44);
-        double w = TWO_PI * fc / fs;
-        double c = std::cos(w), s = std::sin(w);
-        double alpha = s / (2.0 * std::max(0.1, q));
+        const auto [c, alpha] = cos_alpha(fc, q, fs);
         double a0 = 1.0 + alpha;
         b0 = (1.0 + c) * 0.5 / a0;
         b1 = -(1.0 + c) / a0;
@@ -146,10 +128,7 @@ struct Biquad {
     }
 
     void set_bp(double fc, double q, double fs) {
-        fc = std::clamp(fc, 5.0, fs * 0.44);
-        double w = TWO_PI * fc / fs;
-        double c = std::cos(w), s = std::sin(w);
-        double alpha = s / (2.0 * std::max(0.1, q));
+        const auto [c, alpha] = cos_alpha(fc, q, fs);
         double a0 = 1.0 + alpha;
         b0 = alpha / a0;
         b1 = 0.0;
@@ -159,10 +138,7 @@ struct Biquad {
     }
 
     void set_peak(double fc, double q, double gain_db, double fs) {
-        fc = std::clamp(fc, 5.0, fs * 0.44);
-        double w = TWO_PI * fc / fs;
-        double c = std::cos(w), s = std::sin(w);
-        double alpha = s / (2.0 * std::max(0.1, q));
+        const auto [c, alpha] = cos_alpha(fc, q, fs);
         double A = std::pow(10.0, gain_db / 40.0);
         double a0 = 1.0 + alpha / A;
         b0 = (1.0 + alpha * A) / a0;
@@ -274,23 +250,17 @@ struct ModalHit {
     int attack_samps = 32;
     double decay = 0.999;
     double env = 0.0;
-    double phase = 0.0;
-    double dphase = 0.0;
-    double noise_mix = 1.0;
     double amp = 0.0;
     int target_emitter = 0;
     Biquad bp;
 
     void trigger(double freq_hz, double q, double tau_sec, double attack_ms,
-                 double amplitude, double n_mix, int emitter, double fs) {
+                 double amplitude, int emitter, double fs) {
         active = true;
         age = 0;
         attack_samps = std::max(1, (int)std::round(attack_ms * 0.001 * fs));
         decay = std::exp(-1.0 / std::max(0.002, tau_sec * fs));
         env = 1.0;
-        phase = 0.0;
-        dphase = TWO_PI * std::clamp(freq_hz, 20.0, fs * 0.42) / fs;
-        noise_mix = std::clamp(n_mix, 0.0, 1.0);
         amp = amplitude;
         target_emitter = emitter;
         bp.reset();
@@ -304,10 +274,7 @@ struct ModalHit {
             atk = 0.5 * (1.0 - std::cos(PI * (double)age / (double)attack_samps));
         }
         double n = bp.process(rng.normal());
-        double tone = (noise_mix < 0.999) ? std::sin(phase) : 0.0;
-        phase += dphase;
-        if (phase >= TWO_PI) phase -= TWO_PI;
-        double sig = atk * env * amp * (noise_mix * n + (1.0 - noise_mix) * tone);
+        double sig = atk * env * amp * n;
         ++age;
         if (age >= attack_samps) env *= decay;
         if (env < 1e-4) active = false;
@@ -323,39 +290,45 @@ struct ScheduledHit {
     double tau_sec = 0.05;
     double attack_ms = 1.2;
     double amp = 0.1;
-    double noise_mix = 1.0;
     int target_emitter = 0;
 };
 
-template <size_t CAP = 128>
 struct FixedHitQueue {
-    std::array<ScheduledHit, CAP> items{};
+    std::array<ScheduledHit, 128> items{};
 
     void push(double delay_sec, double freq_hz, double q, double tau_sec,
-              double attack_ms, double amp, double noise_mix, int target_emitter) {
+              double attack_ms, double amp, int target_emitter) {
         for (auto &it : items) {
             if (!it.used) {
-                it = {true, delay_sec, freq_hz, q, tau_sec, attack_ms, amp, noise_mix, target_emitter};
+                it = {true, delay_sec, freq_hz, q, tau_sec, attack_ms, amp, target_emitter};
                 return;
             }
         }
     }
 };
 
-inline void spherical_xyz(double radius, double azim_deg, double elev_deg, float &x, float &y, float &z) {
+inline void spherical_xyz(double radius, double azim_deg, double elev_deg, StillEmitterLayout &e) {
     double az = azim_deg * PI / 180.0;
     double el = elev_deg * PI / 180.0;
     double ce = std::cos(el);
-    x = (float)(radius * ce * std::sin(az));
-    y = (float)(radius * std::sin(el));
-    z = (float)(-radius * ce * std::cos(az));
+    e.x = (float)(radius * ce * std::sin(az));
+    e.y = (float)(radius * std::sin(el));
+    e.z = (float)(-radius * ce * std::cos(az));
 }
 
-inline void cylindrical_xyz(double radius, double azim_deg, double height_m, float &x, float &y, float &z) {
+inline void cylindrical_xyz(double radius, double azim_deg, double height_m, StillEmitterLayout &e) {
     double az = azim_deg * PI / 180.0;
-    x = (float)(radius * std::sin(az));
-    y = (float)height_m;
-    z = (float)(-radius * std::cos(az));
+    e.x = (float)(radius * std::sin(az));
+    e.y = (float)height_m;
+    e.z = (float)(-radius * std::cos(az));
+}
+
+inline void set_motion(StillEmitterLayout &e, float blend, int32_t kind, float period, float amount, double phase) {
+    e.reverbBlend = blend;
+    e.motionKind = kind;
+    e.motionPeriod = period;
+    e.motionAmount = amount;
+    e.motionPhase = (float)phase;
 }
 
 struct V3SceneBase {
@@ -363,6 +336,12 @@ struct V3SceneBase {
     double p0 = 0.5, p1 = 0.5, p2 = 0.5;
     double t0 = 0.5, t1 = 0.5, t2 = 0.5; // smoothed targets
     virtual ~V3SceneBase() = default;
+    uint64_t sample_idx = 0;
+    void snap_controls(double a, double b, double c) {
+        set_controls(a, b, c);
+        p0 = t0; p1 = t1; p2 = t2;
+    }
+
     void set_controls(double c0, double c1, double c2) {
         t0 = std::clamp(c0, 0.0, 1.0);
         t1 = std::clamp(c1, 0.0, 1.0);
@@ -451,7 +430,6 @@ struct VeilV3 : V3SceneBase {
     RNG shared_bass_rng;
     DualFractionalNoise shared_bass_fn;
     Biquad shared_bass_hp, shared_bass_lp;
-    uint64_t sample_idx = 0;
 
     VeilV3(double sampleRate, uint64_t seed) : shared_bass_rng(seed + 999) {
         fs = sampleRate;
@@ -490,28 +468,16 @@ struct VeilV3 : V3SceneBase {
         double el_can_hi = lerp(44.0, 76.0, p2);
 
         for (int i = 0; i < 4; ++i) {
-            spherical_xyz(r_deep, -135.0 + i * 90.0, -24.0 + (i % 2) * 14.0, out.emitters[i].x, out.emitters[i].y, out.emitters[i].z);
-            out.emitters[i].reverbBlend = 0.02f;
-            out.emitters[i].motionKind = STILL_MOTION_BREATHE;
-            out.emitters[i].motionPeriod = 29.0f;
-            out.emitters[i].motionAmount = (float)lerp(0.10, 0.36, p2);
-            out.emitters[i].motionPhase = (float)(i * PI * 0.5);
+            spherical_xyz(r_deep, -135.0 + i * 90.0, -24.0 + (i % 2) * 14.0, out.emitters[i]);
+            set_motion(out.emitters[i], 0.02f, STILL_MOTION_BREATHE, 29.0f, (float)lerp(0.10, 0.36, p2), i * PI * 0.5);
         }
         for (int i = 0; i < 4; ++i) {
-            cylindrical_xyz(r_hor, -105.0 + i * 90.0, -0.10 + (i % 2) * 0.28, out.emitters[4 + i].x, out.emitters[4 + i].y, out.emitters[4 + i].z);
-            out.emitters[4 + i].reverbBlend = 0.03f;
-            out.emitters[4 + i].motionKind = STILL_MOTION_ORBIT;
-            out.emitters[4 + i].motionPeriod = 37.0f;
-            out.emitters[4 + i].motionAmount = 0.0f;
-            out.emitters[4 + i].motionPhase = (float)(i * 0.8);
+            cylindrical_xyz(r_hor, -105.0 + i * 90.0, -0.10 + (i % 2) * 0.28, out.emitters[4 + i]);
+            set_motion(out.emitters[4 + i], 0.03f, STILL_MOTION_ORBIT, 37.0f, 0.0f, i * 0.8);
         }
         for (int i = 0; i < 4; ++i) {
-            spherical_xyz(r_can, -75.0 + i * 90.0, lerp(el_can_lo, el_can_hi, (double)i / 3.0), out.emitters[8 + i].x, out.emitters[8 + i].y, out.emitters[8 + i].z);
-            out.emitters[8 + i].reverbBlend = 0.04f;
-            out.emitters[8 + i].motionKind = STILL_MOTION_OVERHEAD_ARC;
-            out.emitters[8 + i].motionPeriod = -23.0f;
-            out.emitters[8 + i].motionAmount = 0.0f;
-            out.emitters[8 + i].motionPhase = (float)(i * PI * 0.25);
+            spherical_xyz(r_can, -75.0 + i * 90.0, lerp(el_can_lo, el_can_hi, (double)i / 3.0), out.emitters[8 + i]);
+            set_motion(out.emitters[8 + i], 0.04f, STILL_MOTION_OVERHEAD_ARC, -23.0f, 0.0f, i * PI * 0.25);
         }
     }
 
@@ -610,7 +576,6 @@ struct CabinV3 : V3SceneBase {
     OUProcess rain_drift{0.0, 28.0, 0.35};
     double drift_tgt = 1.0, drift_env = 1.0;
     Biquad roof_lp[4];
-    uint64_t sample_idx = 0;
 
     CabinV3(double sampleRate, uint64_t seed) : rng(seed) {
         fs = sampleRate;
@@ -695,30 +660,18 @@ struct CabinV3 : V3SceneBase {
         float rev_in  = (float)lerp(0.10, 0.26, p1);
 
         for (int i = 0; i < 4; ++i) {
-            cylindrical_xyz(r_in, -135.0 + i * 90.0, -0.15 + (i % 2) * 0.24, out.emitters[i].x, out.emitters[i].y, out.emitters[i].z);
-            out.emitters[i].reverbBlend = rev_in * 0.6f;
-            out.emitters[i].motionKind = STILL_MOTION_BREATHE;
-            out.emitters[i].motionPeriod = 23.0f + i * 4.0f;
-            out.emitters[i].motionAmount = 0.08f;
-            out.emitters[i].motionPhase = (float)(i * 1.4);
+            cylindrical_xyz(r_in, -135.0 + i * 90.0, -0.15 + (i % 2) * 0.24, out.emitters[i]);
+            set_motion(out.emitters[i], rev_in * 0.6f, STILL_MOTION_BREATHE, 23.0f + i * 4.0f, 0.08f, i * 1.4);
         }
         for (int i = 0; i < 4; ++i) {
-            spherical_xyz(2.10, -110.0 + i * 90.0, 12.0 + (i % 2) * 14.0, out.emitters[4 + i].x, out.emitters[4 + i].y, out.emitters[4 + i].z);
-            out.emitters[4 + i].reverbBlend = rev_in * 0.8f;
-            out.emitters[4 + i].motionKind = STILL_MOTION_ORBIT;
-            out.emitters[4 + i].motionPeriod = 39.0f;
-            out.emitters[4 + i].motionAmount = 0.0f;
-            out.emitters[4 + i].motionPhase = (float)(i * 1.5);
+            spherical_xyz(2.10, -110.0 + i * 90.0, 12.0 + (i % 2) * 14.0, out.emitters[4 + i]);
+            set_motion(out.emitters[4 + i], rev_in * 0.8f, STILL_MOTION_ORBIT, 39.0f, 0.0f, i * 1.5);
         }
         double raz[4] = {-55.0, 55.0, -130.0, 130.0};
         double rel[4] = {42.0, 58.0, 68.0, 48.0};
         for (int i = 0; i < 4; ++i) {
-            spherical_xyz(r_roof, raz[i], rel[i], out.emitters[8 + i].x, out.emitters[8 + i].y, out.emitters[8 + i].z);
-            out.emitters[8 + i].reverbBlend = rev_in;
-            out.emitters[8 + i].motionKind = STILL_MOTION_WANDER;
-            out.emitters[8 + i].motionPeriod = 19.0f + i * 3.0f;
-            out.emitters[8 + i].motionAmount = 0.14f;
-            out.emitters[8 + i].motionPhase = (float)(i * 1.3);
+            spherical_xyz(r_roof, raz[i], rel[i], out.emitters[8 + i]);
+            set_motion(out.emitters[8 + i], rev_in, STILL_MOTION_WANDER, 19.0f + i * 3.0f, 0.14f, i * 1.3);
         }
     }
 
@@ -837,7 +790,6 @@ struct CanopyV3 : V3SceneBase {
     RNG leaf_rng[4];
     Biquad leaf_hp[4], leaf_pk[4], leaf_lp[4], leaf_flut_bp[4];
 
-    uint64_t sample_idx = 0;
 
     CanopyV3(double sampleRate, uint64_t seed) : rng(seed) {
         fs = sampleRate;
@@ -892,27 +844,14 @@ struct CanopyV3 : V3SceneBase {
         double zaz[4] = {-115.0, -38.0, 38.0, 115.0};
 
         for (int i = 0; i < 4; ++i) {
-            cylindrical_xyz(r_tree * 1.08, zaz[i], 0.10, out.emitters[i].x, out.emitters[i].y, out.emitters[i].z);
-            out.emitters[i].reverbBlend = 0.14f;
-            out.emitters[i].motionKind = STILL_MOTION_WANDER;
-            out.emitters[i].motionPeriod = 29.0f + i * 4.0f;
-            out.emitters[i].motionAmount = 0.18f;
-            out.emitters[i].motionPhase = (float)(i * 1.4);
+            cylindrical_xyz(r_tree * 1.08, zaz[i], 0.10, out.emitters[i]);
+            set_motion(out.emitters[i], 0.14f, STILL_MOTION_WANDER, 29.0f + i * 4.0f, 0.18f, i * 1.4);
 
-            spherical_xyz(r_tree, zaz[i] * 0.92, el_lo + (i % 2) * 10.0, out.emitters[4 + i].x, out.emitters[4 + i].y, out.emitters[4 + i].z);
-            out.emitters[4 + i].reverbBlend = 0.16f;
-            out.emitters[4 + i].motionKind = STILL_MOTION_WANDER;
-            out.emitters[4 + i].motionPeriod = 23.0f + i * 3.0f;
-            out.emitters[4 + i].motionAmount = 0.22f;
-            out.emitters[4 + i].motionPhase = (float)(i * 1.1);
+            spherical_xyz(r_tree, zaz[i] * 0.92, el_lo + (i % 2) * 10.0, out.emitters[4 + i]);
+            set_motion(out.emitters[4 + i], 0.16f, STILL_MOTION_WANDER, 23.0f + i * 3.0f, 0.22f, i * 1.1);
 
-            spherical_xyz(r_tree * 0.95, zaz[i] * 0.85, lerp(el_lo + 14.0, el_hi, (double)i / 3.0),
-                          out.emitters[8 + i].x, out.emitters[8 + i].y, out.emitters[8 + i].z);
-            out.emitters[8 + i].reverbBlend = 0.18f;
-            out.emitters[8 + i].motionKind = STILL_MOTION_OVERHEAD_ARC;
-            out.emitters[8 + i].motionPeriod = -27.0f - i * 2.0f;
-            out.emitters[8 + i].motionAmount = 0.0f;
-            out.emitters[8 + i].motionPhase = (float)(i * 1.6);
+            spherical_xyz(r_tree * 0.95, zaz[i] * 0.85, lerp(el_lo + 14.0, el_hi, (double)i / 3.0), out.emitters[8 + i]);
+            set_motion(out.emitters[8 + i], 0.18f, STILL_MOTION_OVERHEAD_ARC, -27.0f - i * 2.0f, 0.0f, i * 1.6);
         }
     }
 
@@ -1065,7 +1004,6 @@ struct UndertowV3 : V3SceneBase {
 
     double s_swell = 0.2, s_crest = 0.1, s_mist = 0.1;
     double cur_swell = 0.2, cur_crest = 0.1, cur_mist = 0.1;
-    uint64_t sample_idx = 0;
 
     UndertowV3(double sampleRate, uint64_t seed) : shared_bed_rng(seed + 777) {
         fs = sampleRate;
@@ -1113,28 +1051,16 @@ struct UndertowV3 : V3SceneBase {
         double arc     = lerp(65.0, 145.0, p2);
 
         for (int i = 0; i < 4; ++i) {
-            cylindrical_xyz(r_bed, -135.0 + i * 90.0, -0.22, out.emitters[i].x, out.emitters[i].y, out.emitters[i].z);
-            out.emitters[i].reverbBlend = 0.05f;
-            out.emitters[i].motionKind = STILL_MOTION_BREATHE;
-            out.emitters[i].motionPeriod = 27.0f;
-            out.emitters[i].motionAmount = 0.20f;
-            out.emitters[i].motionPhase = (float)(i * PI * 0.5);
+            cylindrical_xyz(r_bed, -135.0 + i * 90.0, -0.22, out.emitters[i]);
+            set_motion(out.emitters[i], 0.05f, STILL_MOTION_BREATHE, 27.0f, 0.20f, i * PI * 0.5);
         }
         for (int i = 0; i < 4; ++i) {
-            cylindrical_xyz(r_swell, lerp(-arc, arc, (double)i / 3.0), -0.05 + (i % 2) * 0.14, out.emitters[4 + i].x, out.emitters[4 + i].y, out.emitters[4 + i].z);
-            out.emitters[4 + i].reverbBlend = 0.12f;
-            out.emitters[4 + i].motionKind = STILL_MOTION_WANDER;
-            out.emitters[4 + i].motionPeriod = 21.0f + i * 3.0f;
-            out.emitters[4 + i].motionAmount = 0.22f;
-            out.emitters[4 + i].motionPhase = (float)(i * 1.3);
+            cylindrical_xyz(r_swell, lerp(-arc, arc, (double)i / 3.0), -0.05 + (i % 2) * 0.14, out.emitters[4 + i]);
+            set_motion(out.emitters[4 + i], 0.12f, STILL_MOTION_WANDER, 21.0f + i * 3.0f, 0.22f, i * 1.3);
         }
         for (int i = 0; i < 4; ++i) {
-            spherical_xyz(lerp(1.10, 1.75, p2), lerp(-165.0, 165.0, (double)i / 3.0), 12.0 + (i % 2) * 20.0, out.emitters[8 + i].x, out.emitters[8 + i].y, out.emitters[8 + i].z);
-            out.emitters[8 + i].reverbBlend = 0.18f;
-            out.emitters[8 + i].motionKind = STILL_MOTION_WANDER;
-            out.emitters[8 + i].motionPeriod = 19.0f + i * 4.0f;
-            out.emitters[8 + i].motionAmount = 0.26f;
-            out.emitters[8 + i].motionPhase = (float)(i * 1.7);
+            spherical_xyz(lerp(1.10, 1.75, p2), lerp(-165.0, 165.0, (double)i / 3.0), 12.0 + (i % 2) * 20.0, out.emitters[8 + i]);
+            set_motion(out.emitters[8 + i], 0.18f, STILL_MOTION_WANDER, 19.0f + i * 4.0f, 0.26f, i * 1.7);
         }
     }
 
@@ -1237,7 +1163,6 @@ struct RainV3 : V3SceneBase {
     OUProcess rain_breath{0.0, 18.0, 0.20};
     OUProcess drop_ou{0.0, 7.5, 0.22};
     double cur_gain = 1.0, cur_drop_rate = 150.0;
-    uint64_t sample_idx = 0;
 
     RainV3(double sampleRate, uint64_t seed) : rng(seed) {
         fs = sampleRate;
@@ -1328,31 +1253,17 @@ struct RainV3 : V3SceneBase {
         double r_out = lerp(1.10, 2.25, p2);
         double zaz[4] = {-118.0, -40.0, 40.0, 118.0};
         for (int i = 0; i < 4; ++i) {
-            spherical_xyz(r_out * 1.10, zaz[i], lerp(12.0, 28.0, p2) + (i % 2) * 14.0,
-                          out.emitters[i].x, out.emitters[i].y, out.emitters[i].z);
-            out.emitters[i].reverbBlend = 0.14f;
-            out.emitters[i].motionKind = STILL_MOTION_WANDER;
-            out.emitters[i].motionPeriod = 27.0f + i * 4.0f;
-            out.emitters[i].motionAmount = 0.16f;
-            out.emitters[i].motionPhase = (float)(i * 1.2);
+            spherical_xyz(r_out * 1.10, zaz[i], lerp(12.0, 28.0, p2) + (i % 2) * 14.0, out.emitters[i]);
+            set_motion(out.emitters[i], 0.14f, STILL_MOTION_WANDER, 27.0f + i * 4.0f, 0.16f, i * 1.2);
         }
         for (int i = 0; i < 4; ++i) {
-            spherical_xyz(r_out * 0.90, zaz[i] * 0.85, 34.0 + (i % 2) * 26.0,
-                          out.emitters[4 + i].x, out.emitters[4 + i].y, out.emitters[4 + i].z);
-            out.emitters[4 + i].reverbBlend = 0.18f;
-            out.emitters[4 + i].motionKind = STILL_MOTION_WANDER;
-            out.emitters[4 + i].motionPeriod = 21.0f + i * 3.0f;
-            out.emitters[4 + i].motionAmount = 0.20f;
-            out.emitters[4 + i].motionPhase = (float)(i * 1.5);
+            spherical_xyz(r_out * 0.90, zaz[i] * 0.85, 34.0 + (i % 2) * 26.0, out.emitters[4 + i]);
+            set_motion(out.emitters[4 + i], 0.18f, STILL_MOTION_WANDER, 21.0f + i * 3.0f, 0.20f, i * 1.5);
         }
         double gaz[4] = {-75.0, 75.0, -155.0, 155.0};
         for (int i = 0; i < 4; ++i) {
-            spherical_xyz(r_out * 0.92, gaz[i], -14.0, out.emitters[8 + i].x, out.emitters[8 + i].y, out.emitters[8 + i].z);
-            out.emitters[8 + i].reverbBlend = 0.16f;
-            out.emitters[8 + i].motionKind = STILL_MOTION_WANDER;
-            out.emitters[8 + i].motionPeriod = 25.0f + i * 4.0f;
-            out.emitters[8 + i].motionAmount = 0.15f;
-            out.emitters[8 + i].motionPhase = (float)(i * 1.1);
+            spherical_xyz(r_out * 0.92, gaz[i], -14.0, out.emitters[8 + i]);
+            set_motion(out.emitters[8 + i], 0.16f, STILL_MOTION_WANDER, 25.0f + i * 4.0f, 0.15f, i * 1.1);
         }
     }
 
@@ -1507,7 +1418,6 @@ struct SteamV3 : V3SceneBase {
     Biquad boil_agit_lp;
     double lagged_p = 0.0;
     double mod_boil = 1.0, mod_mid = 1.0, mod_jet = 1.0;
-    uint64_t sample_idx = 0;
 
     SteamV3(double sampleRate, uint64_t seed) : rng(seed) {
         fs = sampleRate;
@@ -1567,28 +1477,20 @@ struct SteamV3 : V3SceneBase {
         double pipe_spread = lerp(10.0, 72.0, p2);
         float pipe_rev = (float)lerp(0.08, 0.28, p2);
 
-        spherical_xyz(1.15, -8.0, -14.0, out.emitters[0].x, out.emitters[0].y, out.emitters[0].z);
-        spherical_xyz(1.15,  8.0, -14.0, out.emitters[1].x, out.emitters[1].y, out.emitters[1].z);
-        spherical_xyz(1.10, -pipe_spread * 0.65, -2.0, out.emitters[2].x, out.emitters[2].y, out.emitters[2].z);
-        spherical_xyz(1.10,  pipe_spread * 0.65, -2.0, out.emitters[3].x, out.emitters[3].y, out.emitters[3].z);
-        spherical_xyz(1.20, -pipe_spread, 8.0, out.emitters[4].x, out.emitters[4].y, out.emitters[4].z);
-        spherical_xyz(1.20,  pipe_spread, 8.0, out.emitters[5].x, out.emitters[5].y, out.emitters[5].z);
+        spherical_xyz(1.15, -8.0, -14.0, out.emitters[0]);
+        spherical_xyz(1.15,  8.0, -14.0, out.emitters[1]);
+        spherical_xyz(1.10, -pipe_spread * 0.65, -2.0, out.emitters[2]);
+        spherical_xyz(1.10,  pipe_spread * 0.65, -2.0, out.emitters[3]);
+        spherical_xyz(1.20, -pipe_spread, 8.0, out.emitters[4]);
+        spherical_xyz(1.20,  pipe_spread, 8.0, out.emitters[5]);
         for (int i = 0; i < 6; ++i) {
-            out.emitters[i].reverbBlend = (i >= 2) ? pipe_rev : 0.08f;
-            out.emitters[i].motionKind = STILL_MOTION_BREATHE;
-            out.emitters[i].motionPeriod = 21.0f + i * 3.0f;
-            out.emitters[i].motionAmount = 0.06f;
-            out.emitters[i].motionPhase = (float)(i * 1.1);
+            set_motion(out.emitters[i], (i >= 2) ? pipe_rev : 0.08f, STILL_MOTION_BREATHE, 21.0f + i * 3.0f, 0.06f, i * 1.1);
         }
         double jaz[6] = {-78.0, 78.0, -118.0, 118.0, -155.0, 155.0};
         double jel[6] = {18.0, 18.0, 34.0, 34.0, 52.0, 52.0};
         for (int i = 0; i < 6; ++i) {
-            spherical_xyz(1.30, jaz[i], jel[i], out.emitters[6 + i].x, out.emitters[6 + i].y, out.emitters[6 + i].z);
-            out.emitters[6 + i].reverbBlend = 0.08f;
-            out.emitters[6 + i].motionKind = (i >= 4) ? STILL_MOTION_OVERHEAD_ARC : STILL_MOTION_WANDER;
-            out.emitters[6 + i].motionPeriod = (i >= 4 && i % 2 != 0 ? -1.0f : 1.0f) * (23.0f + i * 3.0f);
-            out.emitters[6 + i].motionAmount = 0.18f;
-            out.emitters[6 + i].motionPhase = (float)(i * 1.05);
+            spherical_xyz(1.30, jaz[i], jel[i], out.emitters[6 + i]);
+            set_motion(out.emitters[6 + i], 0.08f, (i >= 4) ? STILL_MOTION_OVERHEAD_ARC : STILL_MOTION_WANDER, (i >= 4 && i % 2 != 0 ? -1.0f : 1.0f) * (23.0f + i * 3.0f), 0.18f, i * 1.05);
         }
     }
 
@@ -1725,7 +1627,6 @@ struct DriftV3 : V3SceneBase {
 
     OUProcess road_surf_ou{0.0, 6.5, 0.25};
     double road_mod = 1.0;
-    uint64_t sample_idx = 0;
 
     DriftV3(double sampleRate, uint64_t seed) : rng(seed) {
         fs = sampleRate;
@@ -1802,30 +1703,18 @@ struct DriftV3 : V3SceneBase {
 
         double az0[4] = {-140.0, 140.0, -65.0, 65.0};
         for (int i = 0; i < 4; ++i) {
-            cylindrical_xyz(r_cab * 1.08, az0[i], -0.32, out.emitters[i].x, out.emitters[i].y, out.emitters[i].z);
-            out.emitters[i].reverbBlend = rev * 0.5f;
-            out.emitters[i].motionKind = STILL_MOTION_BREATHE;
-            out.emitters[i].motionPeriod = 24.0f + i * 4.0f;
-            out.emitters[i].motionAmount = 0.06f;
-            out.emitters[i].motionPhase = (float)(i * 1.5);
+            cylindrical_xyz(r_cab * 1.08, az0[i], -0.32, out.emitters[i]);
+            set_motion(out.emitters[i], rev * 0.5f, STILL_MOTION_BREATHE, 24.0f + i * 4.0f, 0.06f, i * 1.5);
         }
         double az1[4] = {-55.0, 55.0, -125.0, 125.0};
         for (int i = 0; i < 4; ++i) {
-            cylindrical_xyz(r_cab, az1[i], 0.08, out.emitters[4 + i].x, out.emitters[4 + i].y, out.emitters[4 + i].z);
-            out.emitters[4 + i].reverbBlend = rev;
-            out.emitters[4 + i].motionKind = STILL_MOTION_STATIC;
-            out.emitters[4 + i].motionPeriod = 30.0f;
-            out.emitters[4 + i].motionAmount = 0.0f;
-            out.emitters[4 + i].motionPhase = 0.0f;
+            cylindrical_xyz(r_cab, az1[i], 0.08, out.emitters[4 + i]);
+            set_motion(out.emitters[4 + i], rev, STILL_MOTION_STATIC, 30.0f, 0.0f, 0.0f);
         }
         double az2[4] = {-45.0, 45.0, -135.0, 135.0};
         for (int i = 0; i < 4; ++i) {
-            spherical_xyz(r_cab * 0.92, az2[i], 48.0, out.emitters[8 + i].x, out.emitters[8 + i].y, out.emitters[8 + i].z);
-            out.emitters[8 + i].reverbBlend = rev * 0.9f;
-            out.emitters[8 + i].motionKind = STILL_MOTION_WANDER;
-            out.emitters[8 + i].motionPeriod = 28.0f + i * 3.0f;
-            out.emitters[8 + i].motionAmount = 0.08f;
-            out.emitters[8 + i].motionPhase = (float)(i * 1.2);
+            spherical_xyz(r_cab * 0.92, az2[i], 48.0, out.emitters[8 + i]);
+            set_motion(out.emitters[8 + i], rev * 0.9f, STILL_MOTION_WANDER, 28.0f + i * 3.0f, 0.08f, i * 1.2);
         }
     }
 
@@ -1979,7 +1868,7 @@ struct TrainV3 : V3SceneBase {
     static constexpr int MAX_HITS = 40;
     std::array<ModalHit, MAX_HITS> hits;
     int hit_cursor = 0;
-    FixedHitQueue<128> queue;
+    FixedHitQueue queue;
 
     int track_state = 1;
     double state_timer = 10.0;
@@ -2004,7 +1893,6 @@ struct TrainV3 : V3SceneBase {
 
     Biquad out_hp[12], out_lp[12];
     double speed_mod = 0.0, track_mod = 0.0, bridge_mod = 0.0, sway_mod = 0.0, drone_mod = 0.0;
-    uint64_t sample_idx = 0;
 
     TrainV3(double sampleRate, uint64_t seed) : rng(seed) {
         fs = sampleRate;
@@ -2046,19 +1934,19 @@ struct TrainV3 : V3SceneBase {
     }
 
     void spawn_hit(double f, double q, double tau, double atk_ms, double amp, int em) {
-        hits[hit_cursor].trigger(f, q, tau, atk_ms, amp, 1.0, em, fs);
+        hits[hit_cursor].trigger(f, q, tau, atk_ms, amp, em, fs);
         hit_cursor = (hit_cursor + 1) % MAX_HITS;
     }
 
     void queue_rail_clack(double delay, double scale, int em, bool front_bogie) {
         double f_thud = front_bogie ? rng.uniform(58.0, 92.0) : rng.uniform(68.0, 108.0);
-        queue.push(delay,         f_thud,                      1.6, rng.uniform(0.055, 0.095), 2.0, 1.35 * scale, 1.0, em);
-        queue.push(delay + 0.002, rng.uniform(240.0, 480.0),   1.8, rng.uniform(0.026, 0.048), 1.2, 0.72 * scale, 1.0, em);
-        queue.push(delay + 0.003, rng.uniform(1250.0, 3200.0), 1.6, rng.uniform(0.008, 0.018), 0.6, 0.44 * scale, 1.0, em);
+        queue.push(delay,         f_thud,                      1.6, rng.uniform(0.055, 0.095), 2.0, 1.35 * scale, em);
+        queue.push(delay + 0.002, rng.uniform(240.0, 480.0),   1.8, rng.uniform(0.026, 0.048), 1.2, 0.72 * scale, em);
+        queue.push(delay + 0.003, rng.uniform(1250.0, 3200.0), 1.6, rng.uniform(0.008, 0.018), 0.6, 0.44 * scale, em);
         if (rng.uniform() < 0.65) {
             int wall = (rng.uniform() < 0.5) ? 8 : 9;
             queue.push(delay + rng.uniform(0.012, 0.032), rng.uniform(190.0, 420.0), 1.9,
-                       rng.uniform(0.028, 0.060), 2.5, 0.24 * scale, 1.0, wall);
+                       rng.uniform(0.028, 0.060), 2.5, 0.24 * scale, wall);
         }
     }
 
@@ -2098,25 +1986,21 @@ struct TrainV3 : V3SceneBase {
         double w_coach = lerp(0.88, 1.85, p2);
         float rev_c = (float)lerp(0.10, 0.30, p2);
 
-        spherical_xyz(0.95, -20.0, -32.0, out.emitters[0].x, out.emitters[0].y, out.emitters[0].z);
-        spherical_xyz(0.95,  20.0, -32.0, out.emitters[1].x, out.emitters[1].y, out.emitters[1].z);
-        cylindrical_xyz(w_coach, -70.0, -0.35, out.emitters[2].x, out.emitters[2].y, out.emitters[2].z);
-        cylindrical_xyz(w_coach,  70.0, -0.35, out.emitters[3].x, out.emitters[3].y, out.emitters[3].z);
-        cylindrical_xyz(w_coach, -112.0, -0.35, out.emitters[4].x, out.emitters[4].y, out.emitters[4].z);
-        cylindrical_xyz(w_coach,  112.0, -0.35, out.emitters[5].x, out.emitters[5].y, out.emitters[5].z);
+        spherical_xyz(0.95, -20.0, -32.0, out.emitters[0]);
+        spherical_xyz(0.95,  20.0, -32.0, out.emitters[1]);
+        cylindrical_xyz(w_coach, -70.0, -0.35, out.emitters[2]);
+        cylindrical_xyz(w_coach,  70.0, -0.35, out.emitters[3]);
+        cylindrical_xyz(w_coach, -112.0, -0.35, out.emitters[4]);
+        cylindrical_xyz(w_coach,  112.0, -0.35, out.emitters[5]);
         out.emitters[6].x = 0.0f; out.emitters[6].y = -0.55f; out.emitters[6].z = -1.65f;
         out.emitters[7].x = 0.0f; out.emitters[7].y = -0.55f; out.emitters[7].z =  1.65f;
-        cylindrical_xyz(w_coach * 0.90, -84.0, 0.08, out.emitters[8].x, out.emitters[8].y, out.emitters[8].z);
-        cylindrical_xyz(w_coach * 0.90,  84.0, 0.08, out.emitters[9].x, out.emitters[9].y, out.emitters[9].z);
-        spherical_xyz(w_coach * 1.05, -45.0, 52.0, out.emitters[10].x, out.emitters[10].y, out.emitters[10].z);
-        spherical_xyz(w_coach * 1.05,  45.0, 52.0, out.emitters[11].x, out.emitters[11].y, out.emitters[11].z);
+        cylindrical_xyz(w_coach * 0.90, -84.0, 0.08, out.emitters[8]);
+        cylindrical_xyz(w_coach * 0.90,  84.0, 0.08, out.emitters[9]);
+        spherical_xyz(w_coach * 1.05, -45.0, 52.0, out.emitters[10]);
+        spherical_xyz(w_coach * 1.05,  45.0, 52.0, out.emitters[11]);
 
         for (int i = 0; i < 12; ++i) {
-            out.emitters[i].reverbBlend = (i >= 6) ? rev_c : rev_c * 0.6f;
-            out.emitters[i].motionKind = STILL_MOTION_STATIC;
-            out.emitters[i].motionPeriod = 0.0f;
-            out.emitters[i].motionAmount = 0.0f;
-            out.emitters[i].motionPhase = 0.0f;
+            set_motion(out.emitters[i], (i >= 6) ? rev_c : rev_c * 0.6f, STILL_MOTION_STATIC, 0.0f, 0.0f, 0.0f);
         }
     }
 
@@ -2421,10 +2305,7 @@ struct SceneEngineImpl {
             xfade_pos = 1.0;
             active_scene = prev_scene = target.sceneId;
             cur_vol = std::clamp((double)target.volume, 0.0, 1.0);
-            auto &sc = scenes[active_scene];
-            sc->p0 = sc->t0 = std::clamp(target.primary, 0.0, 1.0);
-            sc->p1 = sc->t1 = std::clamp(target.secondary, 0.0, 1.0);
-            sc->p2 = sc->t2 = std::clamp(target.tertiary, 0.0, 1.0);
+            scenes[active_scene]->snap_controls(target.primary, target.secondary, target.tertiary);
             sm_low = sm_mid = sm_high = sm_pulse = sm_env = 0.0;
         }
 
@@ -2432,19 +2313,13 @@ struct SceneEngineImpl {
             if (gate < 5e-4) {
                 prev_scene = active_scene = target.sceneId;
                 xfade_pos = 1.0;
-                auto &sc = scenes[active_scene];
-                sc->p0 = sc->t0 = std::clamp(target.primary, 0.0, 1.0);
-                sc->p1 = sc->t1 = std::clamp(target.secondary, 0.0, 1.0);
-                sc->p2 = sc->t2 = std::clamp(target.tertiary, 0.0, 1.0);
+                scenes[active_scene]->snap_controls(target.primary, target.secondary, target.tertiary);
             } else if (xfade_pos >= 1.0) {
                 prev_scene = active_scene;
                 active_scene = target.sceneId;
                 xfade_pos = 0.0;
                 // Snap controls immediately on the newly entering scene so no stale slider jump occurs
-                auto &sc = scenes[active_scene];
-                sc->p0 = sc->t0 = std::clamp(target.primary, 0.0, 1.0);
-                sc->p1 = sc->t1 = std::clamp(target.secondary, 0.0, 1.0);
-                sc->p2 = sc->t2 = std::clamp(target.tertiary, 0.0, 1.0);
+                scenes[active_scene]->snap_controls(target.primary, target.secondary, target.tertiary);
             } else if (target.sceneId == prev_scene) {
                 // Smooth reversal: swap roles and invert crossfade angle continuously
                 std::swap(active_scene, prev_scene);
