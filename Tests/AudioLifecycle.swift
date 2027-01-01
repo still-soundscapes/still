@@ -286,8 +286,28 @@ import NoiseDSP
         let baseline = ScenePreferences.load()
         try require(abs(baseline.activeControls.primary - 0.5) < 1e-9, "L5: baseline persisted")
 
-        // Rapid slider drag updates must NOT synchronously write UserDefaults, while updating live emitters.
-        let emittersBefore = model.sceneEmitters
+        // Rapid slider drag updates must NOT synchronously write UserDefaults, while updating live v3 audio.
+        try model.startOffline(sampleRate: 48000)
+        defer { model.finishOffline() }
+        func highFreqTilt(blocks: Int) throws -> Double {
+            var total = 0.0, high = 0.0, prev = 0.0
+            for block in 0..<blocks {
+                let buf = try model.renderOffline()
+                if block < 12 { continue }
+                for f in 0..<Int(buf.frameLength) {
+                    let s = 0.5 * (Double(buf.floatChannelData![0][f]) + Double(buf.floatChannelData![1][f]))
+                    let diff = s - prev
+                    prev = s
+                    total += s * s
+                    high += diff * diff
+                }
+            }
+            return 10 * log10(high / max(total, 1e-20))
+        }
+        model.preferences.activeControls.primary = 0.05
+        let darkTilt = try highFreqTilt(blocks: 36)
+        model.preferences.activeControls.primary = 0.5
+        model.flushPreferences()
         for step in 1...10 {
             model.preferences.activeControls.primary = Double(step) * 0.095
         }
@@ -295,10 +315,12 @@ import NoiseDSP
         let stillBaseline = ScenePreferences.load()
         try require(abs(stillBaseline.activeControls.primary - 0.5) < 1e-9,
                     "L5: slider drag must debounce UserDefaults writes instead of writing synchronously")
-        try require(emittersBefore.first?.generator.presentationDB != model.sceneEmitters.first?.generator.presentationDB,
-                    "L5: live audio emitters must update immediately during slider drag")
+        let brightTilt = try highFreqTilt(blocks: 36)
+        try require(brightTilt > darkTilt + 3.0,
+                    "L5: live v3 audio must brighten immediately before 300 ms persistence debounce (dark=\(darkTilt) dB, bright=\(brightTilt) dB)")
 
         // Pausing flushes pending preference edits immediately.
+        try require(model.pendingPreferencesPersist, "L5: preferences must still be pending immediately before pause()")
         model.pause(immediate: true)
         try require(!model.pendingPreferencesPersist, "L5: pause() must flush pending preferences")
         let afterPause = ScenePreferences.load()

@@ -23,16 +23,27 @@ bash build.sh
 ## Automated Verification Suites
 
 ### Silent Verification (Safe for CI & Headless Runs)
-- **C++ DSP & PRNG:** `bash test.sh` (determinism, block invariance, spectral slope accuracy, A-weighted loudness matching, Poisson drift, queue overflow, timer silence).
-- **Build & Signing Contracts:** `python3 -m unittest discover -s Tests -p "test_*.py"`.
-- **Swift Offline Audio & UI Snapshots:**
+- **C++ v3 DSP, PRNG & Swift Lifecycle:** `bash test.sh` (null/range guards, determinism, block invariance, queue overflow, VeilV3 spectral slopes, cross-world A-weighted balance, oversized callbacks & ring boundaries, contention, transitions, pause reset, `AudioLifecycle`, and Python unit tests).
+- **Build, Localization & Signing Contracts:** `python3 -m unittest discover -s Tests -p "test_*.py"`.
+- **Swift Offline Audio & UI Snapshots (genuinely silent):**
   ```bash
-  bash build.sh
-  root="$HOME/Library/Developer/Projects/Still"
-  # ProductBaseline, FireLoudness, SpatialConfiguration, SpatialRendering, ProductUI
+  (
+    set -eu
+    mkdir -p .test-build
+    clang++ -std=c++17 -O3 -pthread -I Sources/NoiseDSP/include -c Sources/NoiseDSP/NoiseDSP.cpp -o .test-build/NoiseDSP.o
+    sources=(Sources/Still/SceneConfiguration.swift Sources/Still/SpatialAudioEngine.swift Sources/Still/AudioModel.swift)
+    for suite in ProductBaseline FireLoudness SpatialConfiguration; do
+      swiftc -D AUDIO_TESTING -parse-as-library -I Sources/NoiseDSP/include \
+        "${sources[@]}" "Tests/$suite.swift" .test-build/NoiseDSP.o -lc++ -o ".test-build/$suite"
+      ".test-build/$suite"
+    done
+    swiftc -D AUDIO_TESTING -parse-as-library -I Sources/NoiseDSP/include \
+      "${sources[@]}" Sources/Still/SceneArtwork.swift Sources/Still/ContentView.swift Tests/ProductUI.swift \
+      .test-build/NoiseDSP.o -lc++ -o .test-build/ProductUI
+    .test-build/ProductUI .test-build/product-ui
+  )
   ```
 - **iOS Simulator Compile Check:** `bash run-simulator.sh --build-only`.
 
-### Live Listening & Blinded Spatial Perception
-- `Tests/spatial_perception.py` prepares and runs a single-blind headphone test comparing continuous noise, ramped bursts, and dry speech through the production spatial graph (see [`SPATIAL-PERCEPTION.md`](SPATIAL-PERCEPTION.md)).
-- `test-spatial.sh` and `test-spatial-media.sh` play live audio — lower device volume before running.
+### Live Audio Tests
+- `test-spatial.sh` and `test-spatial-media.sh` compile and run `SpatialMedia` and `SpatialSmoke`, which play live audio — lower device volume before running.

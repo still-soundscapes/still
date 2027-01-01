@@ -7,53 +7,6 @@
 extern "C" {
 #endif
 
-typedef struct NoiseDSP NoiseDSP;
-
-typedef struct {
-    float volume, color, highpass, lowpass, warmth, presence, width, motion;
-    int texture, playing;
-    double timerSeconds, timerStartRemaining;
-    uint32_t timerRevision;
-} NoiseParameters;
-
-// Compiled procedural layer; all values validated before entering the SPSC queue.
-// excitation:
-//   0 = continuous noise
-//   1 = enveloped noise/tonal events
-//   2 = coherent tone
-// regularity: 0 = exponential intervals, 1 = periodic; intermediate values blend them.
-// period = 0 disables the shared variable-arrival driver. Delay binds foam to its crest.
-// loudnessMode: 0 = unweighted unit RMS (default), 1 = A-weighted perceptual loudness.
-// spectralDriftRate / spectralDriftOctaves: optional Poisson-timed random filter wander
-// for non-repeating spectral evolution (0 = disabled).
-typedef struct {
-    int excitation;
-    double exponent, lowHz, highHz, eventRate, regularity, attack, decay, variation, toneHz;
-    double period, jitter, rise, fall, delay, floor, brightness;
-    // Fixed presentation trim [-60, 24] dB, smoothed live when structural fields are unchanged.
-    double presentationDB;
-    uint64_t driverSeed;
-    int loudnessMode;
-    double spectralDriftRate;
-    double spectralDriftOctaves;
-} NoiseLayer;
-
-// Threading contract (per NoiseDSP instance):
-// - Single-producer / single-consumer (SPSC): all noise_submit and noise_submit_layer
-//   calls for a given instance must be serialized on a single producer thread (or
-//   externally synchronized), because they mutate unsynchronized control-side caches
-//   and the SPSC write index.
-// - All noise_render* calls for a given instance must run on a single consumer thread.
-// - Stop all rendering and submissions before calling noise_destroy.
-int noise_submit_layer(NoiseDSP *dsp, NoiseParameters params, NoiseLayer layer);
-NoiseDSP *noise_create(double sampleRate, uint64_t seed);
-void noise_destroy(NoiseDSP *dsp);
-int noise_submit(NoiseDSP *dsp, NoiseParameters params);
-void noise_render(NoiseDSP *dsp, float *left, float *right, uint32_t frames);
-double noise_remaining(NoiseDSP *dsp);
-// Stop rendering before pairing revision with remaining time for a rebuild snapshot.
-uint32_t noise_timer_revision(NoiseDSP *dsp);
-int noise_finished(NoiseDSP *dsp);
 uint64_t noise_rng_next(uint64_t state[4]);
 void noise_seed(uint64_t state[4], uint64_t seed);
 
@@ -133,8 +86,6 @@ typedef struct NoiseSceneEngine NoiseSceneEngine;
 NoiseSceneEngine *noise_scene_create(double sampleRate, uint64_t seed);
 void noise_scene_destroy(NoiseSceneEngine *engine);
 int noise_scene_submit(NoiseSceneEngine *engine, StillSceneControls controls);
-void noise_scene_set_bypass(NoiseSceneEngine *engine, int32_t bypass);
-int32_t noise_scene_get_bypass(NoiseSceneEngine *engine);
 void noise_scene_mark_paused(NoiseSceneEngine *engine);
 void noise_scene_layout(int32_t sceneId, double primary, double secondary, double tertiary, StillSceneLayout *outLayout);
 // Renders one emitter channel (0..11) from the shared 12-channel ring buffer

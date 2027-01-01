@@ -62,6 +62,7 @@ private final class LifecycleHandles {
 
 @MainActor final class AudioModel: ObservableObject {
     static let shared = AudioModel()
+    static let defaultVolume: Float = 0.7
 
     #if AUDIO_TESTING
     let spatialDisplay = SpatialDisplayState()
@@ -100,15 +101,13 @@ private final class LifecycleHandles {
             } else if oldValue != preferences {
                 schedulePreferencesPersist()
             }
+            if oldValue.timer != preferences.timer {
+                resetTimerCountdown()
+            }
             applyPreferences()
         }
     }
 
-    var settings: ListeningSettings {
-        didSet { send() }
-    }
-
-    @Published var directionCheck: Int?
     @Published var spatialRenderingActive = false
     @Published private(set) var outputDeviceName = "No output device"
     @Published private(set) var isBuiltInSpeaker = false
@@ -132,44 +131,30 @@ private final class LifecycleHandles {
     }
 
     let audioEngine = SpatialAudioEngine()
-    var productPlayback = true
-    var usingCustomEmitters = false
     var sceneEmitters: [SceneEmitter] = []
     var scenePositions: [AVAudio3DPoint] = []
     var sceneMotionTime = 0.0
     var offlineRendering = false
+    private let seed: UInt64 = 2026
     private var currentSceneLayout = StillSceneLayout()
 
-    private var useSceneEngine: Bool {
-        productPlayback && !usingCustomEmitters && audioEngine.sceneEngine != nil
-    }
-
     func visualTelemetry() -> NoiseVisualTelemetry {
-        guard useSceneEngine, playing, let sEngine = audioEngine.sceneEngine else {
+        guard playing, let sEngine = audioEngine.sceneEngine else {
             return NoiseVisualTelemetry()
         }
         return noise_scene_telemetry(sEngine)
     }
 
     private func dspTimerRevision() -> UInt32 {
-        if useSceneEngine, let sEngine = audioEngine.sceneEngine {
-            return noise_scene_timer_revision(sEngine)
-        }
-        return audioEngine.primaryDSP.map { noise_timer_revision($0) } ?? 0
+        audioEngine.sceneEngine.map { noise_scene_timer_revision($0) } ?? 0
     }
 
     private func dspRemaining() -> Double {
-        if useSceneEngine, let sEngine = audioEngine.sceneEngine {
-            return noise_scene_remaining(sEngine)
-        }
-        return audioEngine.primaryDSP.map { noise_remaining($0) } ?? -1
+        audioEngine.sceneEngine.map { noise_scene_remaining($0) } ?? -1
     }
 
     private func dspFinished() -> Bool {
-        if useSceneEngine, let sEngine = audioEngine.sceneEngine {
-            return noise_scene_finished(sEngine) != 0
-        }
-        return audioEngine.primaryDSP.map { noise_finished($0) != 0 } ?? false
+        audioEngine.sceneEngine.map { noise_scene_finished($0) != 0 } ?? false
     }
 
     private func isDSPExpired() -> Bool {
@@ -195,9 +180,6 @@ private final class LifecycleHandles {
     private var artworkTask: Task<Void, Never>?
     private var persistPreferencesTask: Task<Void, Never>?
     private var preferencesDirty = false
-    private var movementPhase = 0.0
-    private var directionMotionTime = 0.0
-    private var directionMotionAmount = 1.0
     private var stopTask: Task<Void, Never>?
     private var sendRetryTask: Task<Void, Never>?
     private var sendRetryCount = 0
@@ -220,7 +202,7 @@ private final class LifecycleHandles {
 
     init() {
         preferences = ScenePreferences.load()
-        settings = ListeningSettings()
+        resetTimerCountdown()
         syncBackgroundState()
         #if !AUDIO_TESTING
         nowPlayingArtworkProvider = { scene in
@@ -300,7 +282,7 @@ private final class LifecycleHandles {
         send()
     }
 
-    // MARK: - Static Spatial Forwarding (Preserves Existing API & Test Hooks)
+    // MARK: - Static Spatial Forwarding
 
     static var headTrackingRequested: Bool { SpatialAudioEngine.headTrackingRequested }
 
@@ -310,31 +292,6 @@ private final class LifecycleHandles {
 
     static func configureSpatialEmitter(_ emitter: AVAudioSourceNode) {
         SpatialAudioEngine.configureSpatialEmitter(emitter)
-    }
-
-    // +X right, +Y up, -Z forward. These eight positions serve standalone direction checks.
-    static let spatialPositions: [AVAudio3DPoint] = [
-        .init(x: -0.5, y: 0, z: -0.8660254), .init(x: 0.5, y: 0, z: -0.8660254),
-        .init(x: 0, y: 0, z: -1), .init(x: 0, y: 0, z: 1),
-        .init(x: 0, y: 1, z: 0), .init(x: 0, y: -1, z: 0),
-        .init(x: -0.5, y: 0, z: 0.8660254), .init(x: 0.5, y: 0, z: 0.8660254)
-    ]
-
-    // Circles lie in the plane perpendicular to each named direction, keeping
-    // that direction's coordinate fixed. Corners are untouched.
-    static func directionPosition(_ index: Int, time: Double, amount: Double) -> AVAudio3DPoint {
-        let base = spatialPositions[index]
-        guard (2...5).contains(index) else { return base }
-        let phase = 2 * .pi * time / 8
-        let radius = amount * tan(.pi / 10)
-        let sine = Float(radius * sin(phase))
-        let cosine = Float(radius * cos(phase))
-        switch index {
-        case 2: return .init(x: cosine, y: -sine, z: base.z)
-        case 3: return .init(x: -cosine, y: -sine, z: base.z)
-        case 4: return .init(x: sine, y: base.y, z: cosine)
-        default: return .init(x: sine, y: base.y, z: -cosine)
-        }
     }
 
     // MARK: - Scene Compilation & Parameter Submission
@@ -364,19 +321,9 @@ private final class LifecycleHandles {
     }
 
     private func applyPreferences() {
-        if settings.timer != preferences.timer {
-            resetTimerCountdown()
-        }
-        var scene = ListeningSettings()
-        scene.spatialEnabled = true
-        scene.directionMotion = false
-        scene.volume = 0.7
-        scene.timer = preferences.timer
-        usingCustomEmitters = false
         currentSceneLayout = preferences.scene.sceneLayout(controls: preferences.activeControls)
         sceneEmitters = preferences.scene.emitters(controls: preferences.activeControls)
         sceneMotionSpeed = Double(currentSceneLayout.motionSpeed)
-        scene.spatialSources = sceneEmitters.map { SpatialSource(level: $0.level) }
 
         // Pad scenePositions if the new scene has more emitters than currently tracked.
         if scenePositions.count < sceneEmitters.count {
@@ -385,17 +332,9 @@ private final class LifecycleHandles {
             })
         }
 
-        settings = scene
         audioEngine.updateHeadTracking(enabled: preferences.headTracking)
-        if audioEngine.engine != nil && productPlayback && sceneEmitters.count > audioEngine.spatialNodes.count && !offlineRendering {
-            rebuildIfNeeded()
-        }
+        send()
         syncTimers()
-    }
-
-    func spatialConfiguration(_ index: Int) -> SpatialSource {
-        let list = settings.spatialSources ?? SpatialSource.defaults
-        return index < list.count ? list[index] : SpatialSource(enabled: false, level: 0)
     }
 
     func send(updateNowPlaying shouldUpdateNowPlaying: Bool = true) {
@@ -406,107 +345,32 @@ private final class LifecycleHandles {
     private func sendInternal(updateNowPlaying shouldUpdateNowPlaying: Bool) {
         sendRetryTask?.cancel()
         sendRetryTask = nil
-        guard audioEngine.hasActiveDSP else {
+        guard let sEngine = audioEngine.sceneEngine else {
             hasPendingSend = false
             return
         }
-        var p = NoiseParameters()
-        let rawVolume = highVolumeCushionActive ? settings.volume * 0.40 : settings.volume
-        p.volume = Float(rawVolume.isFinite ? min(1, max(0, rawVolume)) : 0)
-        p.color = Float(settings.color)
-        p.highpass = Float(settings.highpass)
-        p.lowpass = Float(settings.lowpass)
-        p.warmth = Float(settings.warmth)
-        p.presence = Float(settings.presence)
-        p.width = Float(settings.width)
-        p.motion = settings.motion ? 1 : 0
-        p.texture = Int32(settings.texture)
-        p.playing = playing ? 1 : 0
-        let rawTimerSeconds = Double(settings.timer * 60)
-        p.timerSeconds = rawTimerSeconds.isFinite ? min(28800, max(0, rawTimerSeconds)) : 0
-        p.timerRevision = timerRevision
-        p.timerStartRemaining = timerStartRemaining.isFinite ? min(28800, max(-1, timerStartRemaining)) : -1
+        let rawVolume = highVolumeCushionActive ? Self.defaultVolume * 0.40 : Self.defaultVolume
+        let clampedVolume = rawVolume.isFinite ? min(1, max(0, rawVolume)) : 0
+        let rawTimerSeconds = Double(preferences.timer * 60)
+        let c = preferences.activeControls.clamped
 
-        var submitted = true
-        if audioEngine.isSpatialGraph {
-            if useSceneEngine, let sEngine = audioEngine.sceneEngine {
-                audioEngine.setUseCustomLayerMode(false)
-                audioEngine.applySceneReverb(
-                    layout: currentSceneLayout,
-                    emitterBlends: sceneEmitters.map(\.reverbBlend)
-                )
-                let c = preferences.activeControls.clamped
-                var sc = StillSceneControls()
-                sc.sceneId = preferences.scene.dspSceneID
-                sc.volume = directionCheck == nil ? p.volume : 0
-                sc.primary = c.primary
-                sc.secondary = c.secondary
-                sc.tertiary = c.tertiary
-                sc.playing = p.playing
-                sc.timerSeconds = p.timerSeconds
-                sc.timerStartRemaining = p.timerStartRemaining
-                sc.timerRevision = p.timerRevision
-                submitted = (noise_scene_submit(sEngine, sc) != 0)
-            } else {
-                audioEngine.setUseCustomLayerMode(true)
-                audioEngine.updateRoomAmbience(enabled: settings.roomAmbience == true)
-                let spatialDSPs = audioEngine.spatialDSPs
-                let scenePower = spatialDSPs.indices.reduce(0.0) { sum, i in
-                    let source = spatialConfiguration(i)
-                    return sum + (source.enabled ? source.level * source.level : 0)
-                }
-                // Preserve scene power as independent emitters are enabled or disabled.
-                let sceneScale = 1 / sqrt(max(1, scenePower))
+        var sc = StillSceneControls()
+        sc.sceneId = preferences.scene.dspSceneID
+        sc.volume = clampedVolume
+        sc.primary = c.primary
+        sc.secondary = c.secondary
+        sc.tertiary = c.tertiary
+        sc.playing = playing ? 1 : 0
+        sc.timerSeconds = rawTimerSeconds.isFinite ? min(28800, max(0, rawTimerSeconds)) : 0
+        sc.timerStartRemaining = timerStartRemaining.isFinite ? min(28800, max(-1, timerStartRemaining)) : -1
+        sc.timerRevision = timerRevision
 
-                for (i, pointer) in spatialDSPs.enumerated() {
-                    var spatial = p
-                    spatial.width = 0
-                    spatial.motion = 0
-                    if productPlayback {
-                        if i < sceneEmitters.count {
-                            let configuration = spatialConfiguration(i)
-                            spatial.volume = directionCheck == nil && configuration.enabled ? p.volume : 0
-                            let accepted = noise_submit_layer(pointer, spatial, sceneEmitters[i].generator)
-                            submitted = (accepted != 0) && submitted
-                        } else {
-                            // Unused slot when switching to a scene with fewer emitters: fade smoothly to silence.
-                            spatial.volume = 0
-                            var silent = NoiseLayer()
-                            silent.lowHz = 20
-                            silent.highHz = 18000
-                            let accepted = noise_submit_layer(pointer, spatial, silent)
-                            submitted = (accepted != 0) && submitted
-                        }
-                    } else {
-                        let configuration = spatialConfiguration(i)
-                        spatial.texture = Int32(configuration.texture)
-                        spatial.volume = directionCheck == nil && configuration.enabled
-                            ? p.volume * Float(configuration.level * sceneScale)
-                            : 0
-                        let accepted = noise_submit(pointer, spatial)
-                        submitted = (accepted != 0) && submitted
-                    }
-                }
-            }
-
-            if let checkDSP = audioEngine.checkDSP {
-                // One continuous mono reference moved between positions without per-direction shaping.
-                var reference = p
-                reference.texture = 0
-                reference.color = 0
-                reference.highpass = 80
-                reference.lowpass = 18000
-                reference.warmth = 0
-                reference.presence = 0
-                reference.width = 0
-                reference.motion = 0
-                reference.volume = directionCheck == nil ? 0 : p.volume * 0.5
-                submitted = (noise_submit(checkDSP, reference) != 0) && submitted
-            }
-            updatePositions()
-        } else if let dsp = audioEngine.primaryDSP {
-            submitted = noise_submit(dsp, p) != 0
-        }
+        audioEngine.applySceneReverb(
+            layout: currentSceneLayout,
+            emitterBlends: sceneEmitters.map(\.reverbBlend)
+        )
+        let submitted = noise_scene_submit(sEngine, sc) != 0
+        updatePositions()
 
         hasPendingSend = !submitted
         if !submitted && audioEngine.isRunning && sendRetryCount < maxSendRetries {
@@ -561,7 +425,6 @@ private final class LifecycleHandles {
         playing = false
         spatialRenderingActive = false
         highVolumeCushionActive = false
-        directionCheck = nil
         if !rebuilding && audioEngine.engine != nil {
             outputRouteChanged()
         } else {
@@ -649,7 +512,6 @@ private final class LifecycleHandles {
         refreshRemainingFromDSP()
         flushPreferences()
         spatialRenderingActive = false
-        directionCheck = nil
         playing = false
         // Preserve highVolumeCushionActive through the fade-out so pausing never jumps louder.
         send(updateNowPlaying: false)
@@ -677,24 +539,9 @@ private final class LifecycleHandles {
     func buildEngine(offlineRate: Double? = nil) throws {
         offlineRendering = offlineRate != nil
         sceneMotionTime = 0
-        directionMotionTime = 0
-        directionMotionAmount = settings.directionMotion == false ? 0 : 1
-        let spatial = settings.spatialEnabled == true
-        let count = productPlayback ? max(1, sceneEmitters.count) : SpatialSource.count
-        if productPlayback {
-            scenePositions = sceneEmitters.map { $0.motion.position(base: $0.position, time: sceneMotionTime) }
-        }
-        #if AUDIO_TESTING
-        let includeRef = !productPlayback
-        #else
-        let includeRef = false
-        #endif
+        scenePositions = sceneEmitters.map { $0.motion.position(base: $0.position, time: sceneMotionTime) }
         try audioEngine.build(
-            spatial: spatial,
-            product: productPlayback,
-            emitterCount: count,
-            seed: settings.seed,
-            includeDiagnosticReference: includeRef,
+            seed: seed,
             headTracking: preferences.headTracking,
             offlineRate: offlineRate
         )
@@ -728,14 +575,14 @@ private final class LifecycleHandles {
         audioEngine.engine?.stop()
         if audioEngine.hasActiveDSP, dspTimerRevision() == timerRevision {
             let dspRem = dspRemaining()
-            if dspFinished() || (settings.timer > 0 && dspRem <= 0) {
+            if dspFinished() || (preferences.timer > 0 && dspRem <= 0) {
                 expired = true
                 timerExpired = true
                 timerStartRemaining = -1
                 remaining = 0
             } else {
                 timerStartRemaining = dspRem
-                if settings.timer > 0 {
+                if preferences.timer > 0 {
                     remaining = dspRem
                 }
             }
@@ -752,7 +599,6 @@ private final class LifecycleHandles {
         if expired && wasPlaying {
             cancelStopTask()
             resumeAfterInterruption = false
-            directionCheck = nil
             highVolumeCushionActive = false
             playing = false
         }
@@ -857,8 +703,7 @@ private final class LifecycleHandles {
             }
         }
 
-        let shouldAnimate = playing && !timersDisabledForOffline && settings.spatialEnabled == true &&
-            (!productPlayback || hasContinuousSceneMotion || needsScenePositionEasing)
+        let shouldAnimate = playing && !timersDisabledForOffline && (hasContinuousSceneMotion || needsScenePositionEasing)
         let desiredMovementInterval: TimeInterval = shouldAnimate ? (isBackgrounded ? (1.0 / 6.0) : (1.0 / 15.0)) : 0
         if desiredMovementInterval != scheduledMovementInterval {
             lifecycle.movementTimer?.invalidate()
@@ -899,7 +744,7 @@ private final class LifecycleHandles {
     }
 
     private func tickMotion() {
-        guard playing, settings.spatialEnabled == true, !timersDisabledForOffline else {
+        guard playing, !timersDisabledForOffline else {
             syncTimers()
             return
         }
@@ -911,93 +756,46 @@ private final class LifecycleHandles {
     }
 
     func advanceMotion(seconds: Double) {
-        if productPlayback {
-            guard playing else { return }
-            sceneMotionTime += seconds * sceneMotionSpeed
-            let blend = Float(1 - exp(-seconds / 0.35))
-            let count = min(scenePositions.count, sceneEmitters.count)
-            var converged = true
-            for i in 0..<count {
-                let emitter = sceneEmitters[i]
-                let target = emitter.motion.position(base: emitter.position, time: sceneMotionTime)
-                let point = scenePositions[i]
-                let next = AVAudio3DPoint(
-                    x: point.x + (target.x - point.x) * blend,
-                    y: point.y + (target.y - point.y) * blend,
-                    z: point.z + (target.z - point.z) * blend
-                )
-                let dx = next.x - target.x
-                let dy = next.y - target.y
-                let dz = next.z - target.z
-                let distSq = dx * dx + dy * dy + dz * dz
-                let isStatic = emitter.motion == .still || sceneMotionSpeed <= 1e-6
-                if isStatic && distSq < 1e-8 {
-                    scenePositions[i] = target
-                } else {
-                    scenePositions[i] = next
-                    if distSq >= 1e-8 || !isStatic { converged = false }
-                }
+        guard playing else { return }
+        sceneMotionTime += seconds * sceneMotionSpeed
+        let blend = Float(1 - exp(-seconds / 0.35))
+        let count = min(scenePositions.count, sceneEmitters.count)
+        var converged = true
+        for i in 0..<count {
+            let emitter = sceneEmitters[i]
+            let target = emitter.motion.position(base: emitter.position, time: sceneMotionTime)
+            let point = scenePositions[i]
+            let next = AVAudio3DPoint(
+                x: point.x + (target.x - point.x) * blend,
+                y: point.y + (target.y - point.y) * blend,
+                z: point.z + (target.z - point.z) * blend
+            )
+            let dx = next.x - target.x
+            let dy = next.y - target.y
+            let dz = next.z - target.z
+            let distSq = dx * dx + dy * dy + dz * dz
+            let isStatic = emitter.motion == .still || sceneMotionSpeed <= 1e-6
+            if isStatic && distSq < 1e-8 {
+                scenePositions[i] = target
+            } else {
+                scenePositions[i] = next
+                if distSq >= 1e-8 || !isStatic { converged = false }
             }
-            updatePositions()
-            if !timersDisabledForOffline && converged && !hasContinuousSceneMotion {
-                syncTimers()
-            }
-            return
-        }
-
-        movementPhase += 2 * .pi * seconds / 60
-        directionMotionTime += seconds
-        let target = settings.directionMotion == false ? 0.0 : 1.0
-        directionMotionAmount += (target - directionMotionAmount) * (1 - exp(-seconds / 0.3))
-        if abs(target - directionMotionAmount) < 0.0001 {
-            directionMotionAmount = target
         }
         updatePositions()
+        if !timersDisabledForOffline && converged && !hasContinuousSceneMotion {
+            syncTimers()
+        }
     }
 
     private func updatePositions() {
-        if productPlayback {
-            let count = min(audioEngine.spatialNodes.count, scenePositions.count)
-            for i in 0..<count {
-                audioEngine.spatialNodes[i].position = scenePositions[i]
-            }
-            #if AUDIO_TESTING
-            spatialDisplay.positions = Array(scenePositions.prefix(sceneEmitters.count))
-            #endif
-            return
-        }
-
-        var positions = Self.spatialPositions
-        for i in 0..<SpatialSource.count {
-            let base = Self.directionPosition(i, time: directionMotionTime, amount: directionMotionAmount)
-            if (2...5).contains(i) && directionMotionAmount > 0 {
-                positions[i] = base
-                continue
-            }
-            let phase = movementPhase + Double(i) * .pi / 3
-            let offset = directionCheck == nil && spatialConfiguration(i).moving ? 0.3 : 0.0
-            let x = Double(base.x) + offset * sin(phase)
-            let y = Double(base.y) + offset * sin(phase * 0.7)
-            let z = Double(base.z) + offset * cos(phase)
-            let radius = sqrt(x * x + y * y + z * z)
-            positions[i] = offset == 0 ? base : AVAudio3DPoint(x: Float(x / radius), y: Float(y / radius), z: Float(z / radius))
-        }
-        for (i, node) in audioEngine.spatialNodes.enumerated() where i < positions.count {
-            node.position = positions[i]
+        let count = min(audioEngine.spatialNodes.count, scenePositions.count)
+        for i in 0..<count {
+            audioEngine.spatialNodes[i].position = scenePositions[i]
         }
         #if AUDIO_TESTING
-        spatialDisplay.positions = positions
-        spatialDisplay.referencePosition = directionCheck.map {
-            Self.directionPosition($0, time: directionMotionTime, amount: directionMotionAmount)
-        }
+        spatialDisplay.positions = Array(scenePositions.prefix(sceneEmitters.count))
         #endif
-        if let directionCheck {
-            audioEngine.checkNode?.position = Self.directionPosition(
-                directionCheck,
-                time: directionMotionTime,
-                amount: directionMotionAmount
-            )
-        }
     }
 
     // MARK: - Platform Route, Interruption & Remote Controls
@@ -1121,7 +919,6 @@ private final class LifecycleHandles {
         _ = snapshotTimerStateBeforeStop()
         resumeAfterInterruption = false
         highVolumeCushionActive = false
-        directionCheck = nil
         playing = false
         #if os(iOS)
         audioSessionActive = false
@@ -1241,3 +1038,64 @@ private final class LifecycleHandles {
         #endif
     }
 }
+
+#if AUDIO_TESTING
+@MainActor final class SpatialDisplayState: ObservableObject {
+    @Published var positions: [AVAudio3DPoint] = []
+}
+
+extension AudioModel {
+    var headphoneRenderingConfigured: Bool { audioEngine.environment?.outputType == .headphones }
+    var spatialOutputGain: Float? { audioEngine.environment?.outputVolume }
+    var hasOutputLimiter: Bool {
+        guard let limiter = audioEngine.outputLimiter else { return false }
+        return limiter.audioComponentDescription.componentSubType == kAudioUnitSubType_PeakLimiter
+    }
+    var hasNoOutputEQ: Bool {
+        guard let engine = audioEngine.engine else { return false }
+        return engine.attachedNodes.compactMap { $0 as? AVAudioUnitEQ }.isEmpty
+    }
+    var automaticRenderingConfigured: Bool {
+        guard let environment = audioEngine.environment,
+              audioEngine.spatialNodes.count == Int(STILL_SCENE_EMITTERS) else { return false }
+        return environment.outputType == (offlineRendering ? .headphones : .auto) &&
+            audioEngine.spatialNodes.allSatisfy { $0.renderingAlgorithm == .auto && $0.sourceMode == .pointSource }
+    }
+    var outputChannelCount: AVAudioChannelCount {
+        guard let engine = audioEngine.engine else { return 0 }
+        return offlineRendering
+            ? engine.manualRenderingFormat.channelCount
+            : engine.outputNode.outputFormat(forBus: 0).channelCount
+    }
+    var outputFormatDescription: String {
+        guard sampleRate > 0, let engine = audioEngine.engine else { return "Detected when playback starts" }
+        if offlineRendering { return "\(Int(sampleRate)) Hz · \(outputChannelCount) channels · offline" }
+        let hardware = engine.outputNode.outputFormat(forBus: 0)
+        return "\(Int(sampleRate)) Hz render · \(Int(hardware.sampleRate)) Hz / \(hardware.channelCount) device channels"
+    }
+
+    func startOffline(sampleRate: Double) throws {
+        tearDown()
+        try buildEngine(offlineRate: sampleRate)
+        playing = true
+        send(updateNowPlaying: false)
+        try audioEngine.engine?.start()
+        spatialRenderingActive = audioEngine.isRunning && audioEngine.isSpatialGraph
+    }
+
+    func renderOffline(frames: AVAudioFrameCount = 1024) throws -> AVAudioPCMBuffer {
+        let engine = audioEngine.engine!
+        advanceMotion(seconds: Double(frames) / engine.manualRenderingFormat.sampleRate)
+        let buffer = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: frames)!
+        guard try engine.renderOffline(frames, to: buffer) == .success else {
+            throw NSError(domain: "Still.Test", code: 1)
+        }
+        return buffer
+    }
+
+    func finishOffline() {
+        playing = false
+        tearDown()
+    }
+}
+#endif

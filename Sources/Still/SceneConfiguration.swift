@@ -322,7 +322,7 @@ enum SoundScene: String, Codable, CaseIterable, Identifiable {
 struct ScenePreferences: Codable, Equatable {
     static let key = "still.scenes.v2"
     static let legacySceneKey = "still.scenes.v1"
-    static let timers = ProductPreferences.timers
+    static let timers = [0, 15, 30, 60, 120, 240, 480]
 
     // Never snaps positive durations to 0 ("Keep playing") and never overflows on extreme Int values.
     static func nearestTimer(for minutes: Int) -> Int {
@@ -370,19 +370,22 @@ struct ScenePreferences: Codable, Equatable {
         controlsByScene[scene.rawValue] = value.clamped
     }
 
-    private struct LegacyScenePreferencesV1: Codable {
-        var timer: Int = 0
+    private struct LegacyTimerRecord: Decodable {
+        let timer: Int
     }
 
     static func load(from defaults: UserDefaults = .standard) -> Self {
         var result = Self()
         if let data = defaults.data(forKey: key) {
             result = (try? JSONDecoder().decode(Self.self, from: data)) ?? Self()
-        } else if let v1Data = defaults.data(forKey: legacySceneKey),
-                  let v1 = try? JSONDecoder().decode(LegacyScenePreferencesV1.self, from: v1Data) {
-            result.timer = v1.timer
         } else {
-            result.timer = ProductPreferences.load(from: defaults).timer
+            for legacyKey in [legacySceneKey, "still.product.v1", "still.settings"] {
+                if let data = defaults.data(forKey: legacyKey),
+                   let legacy = try? JSONDecoder().decode(LegacyTimerRecord.self, from: data) {
+                    result.timer = legacy.timer
+                    break
+                }
+            }
         }
         for s in SoundScene.allCases {
             if let saved = result.controlsByScene[s.rawValue] {
@@ -463,16 +466,12 @@ enum EmitterMotion: Equatable {
 }
 
 struct SceneEmitter {
-    let generator: NoiseLayer
     let position: AVAudio3DPoint
-    let level: Double
     let motion: EmitterMotion
     let reverbBlend: Float
 
-    init(generator: NoiseLayer, position: AVAudio3DPoint, level: Double, motion: EmitterMotion = .still, reverbBlend: Float = 0) {
-        self.generator = generator
+    init(position: AVAudio3DPoint, motion: EmitterMotion = .still, reverbBlend: Float = 0) {
         self.position = position
-        self.level = level
         self.motion = motion
         self.reverbBlend = reverbBlend
     }
@@ -480,23 +479,13 @@ struct SceneEmitter {
 
 extension SoundScene {
     func emitters(controls: SceneControls = SceneControls()) -> [SceneEmitter] {
-        let c = controls.clamped
-        let layout = sceneLayout(controls: c)
+        let layout = sceneLayout(controls: controls.clamped)
         let rawEmitters: [StillEmitterLayout] = withUnsafeBytes(of: layout.emitters) { raw in
             Array(raw.bindMemory(to: StillEmitterLayout.self))
         }
-        return rawEmitters.enumerated().map { idx, em in
-            var gen = NoiseLayer()
-            gen.excitation = 0
-            gen.lowHz = 30
-            gen.highHz = 16000
-            let bandWeight = idx < 4 ? (1.0 - c.primary) : (idx < 8 ? c.secondary : c.tertiary)
-            gen.presentationDB = -6.0 + 12.0 * bandWeight
-            gen.driverSeed = UInt64(2026 + idx * 7919)
-            return SceneEmitter(
-                generator: gen,
+        return rawEmitters.map { em in
+            SceneEmitter(
                 position: AVAudio3DPoint(x: em.x, y: em.y, z: em.z),
-                level: 0.72,
                 motion: EmitterMotion(layout: em),
                 reverbBlend: em.reverbBlend
             )

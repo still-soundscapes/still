@@ -7,11 +7,10 @@ mkdir -p .test-build
 clang++ -std=c++17 -O3 -pthread -I Sources/NoiseDSP/include -c Sources/NoiseDSP/NoiseDSP.cpp -o .test-build/NoiseDSP.o
 still_sources=(
  Sources/Still/SceneConfiguration.swift
- Sources/Still/LegacyDiagnostics.swift
  Sources/Still/SpatialAudioEngine.swift
  Sources/Still/AudioModel.swift
 )
-for suite in ProductBaseline FireLoudness SpatialConfiguration SpatialRendering SpatialMedia SpatialSmoke; do
+for suite in ProductBaseline FireLoudness SpatialConfiguration SpatialMedia SpatialSmoke; do
  swiftc -D AUDIO_TESTING -parse-as-library -module-cache-path "$build_root/Cache/clang" -I Sources/NoiseDSP/include \
   "${still_sources[@]}" "Tests/$suite.swift" \
   .test-build/NoiseDSP.o \

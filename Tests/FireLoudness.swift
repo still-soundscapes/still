@@ -16,7 +16,7 @@ import Darwin
             for scene in SoundScene.allCases {
                 let model = AudioModel()
                 model.preferences = ScenePreferences(scene: scene)
-                try model.startOffline(sampleRate: rate, product: true)
+                try model.startOffline(sampleRate: rate)
                 var peak = 0.0
                 var energy = 0.0
                 var count = 0

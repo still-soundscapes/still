@@ -30,14 +30,15 @@ import AVFoundation
             model.preferences.scene = scene
             for controls in [SceneControls(primary: 0, secondary: 0), SceneControls(primary: 1, secondary: 1)] {
                 model.preferences.activeControls = controls
-                try require(model.automaticRenderingConfigured && model.spatialSignalEnabled,
+                try require(model.automaticRenderingConfigured && model.spatialRenderingActive,
                             "Product controls must retain automatic spatial rendering")
                 try require(
-                    model.settings.spatialSources?.count == 12 &&
-                        model.settings.volume == 0.7 &&
+                    model.audioEngine.spatialNodes.count == 12 &&
+                        AudioModel.defaultVolume == 0.7 &&
                         model.spatialOutputGain == 0.5 &&
-                        model.productBoostDB == nil,
-                    "Product controls changed source count/gain"
+                        model.hasOutputLimiter &&
+                        model.hasNoOutputEQ,
+                    "Product controls changed source count/gain or limiter"
                 )
             }
         }

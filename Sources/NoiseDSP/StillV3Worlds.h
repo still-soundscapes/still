@@ -2186,7 +2186,6 @@ struct SceneEngineImpl {
     // Lock-free SPSC control queue (64 slots)
     StillSceneControls queue[64]{};
     std::atomic<uint32_t> read_idx{0}, write_idx{0};
-    std::atomic<int32_t> custom_layer_bypass{0};
 #ifndef NDEBUG
     std::atomic<bool> submitting{false};
     struct SubmitGuard {

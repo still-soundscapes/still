@@ -157,7 +157,7 @@ class BuildPathTests(unittest.TestCase):
             self.assertIn('Sources/NoiseDSP/NoiseDSP.cpp', dsp_compile['args'])
             self.assertIn('.test-build/NoiseDSP.o', dsp_compile['args'])
         compiles = [c for c in calls if c['name'] == 'swiftc']
-        self.assertEqual(len(compiles), 8)
+        self.assertEqual(len(compiles), 7)
         for compile in compiles:
             self.assertIn('.test-build/NoiseDSP.o', compile['args'])
             self.assertFalse(any('SDT.build' in arg for arg in compile['args']))

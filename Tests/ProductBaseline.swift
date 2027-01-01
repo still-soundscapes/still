@@ -13,23 +13,6 @@ import NoiseDSP
     }
 
     static func checkGeometry() throws {
-        let box = SourceRegion.rectilinear(x: -2...2, y: 1...3, z: -4 ... -2)
-        let point = box.point(u: 0.25, v: 0.5, w: 0.75)
-        try require(point.x == -1 && point.y == 2 && point.z == -2.5, "Rectilinear coordinates")
-
-        let cylinder = SourceRegion.cylindrical(radius: 1...3, azimuth: 0...360, height: -1...1)
-        let radial = cylinder.point(u: 0.25, v: 0.5, w: 0.5)
-        try require(abs(Double(radial.x) - sqrt(5)) < 1e-6 && abs(radial.z) < 1e-6 && radial.y == 0,
-                    "Cylinder annulus must be uniform in area, +X right")
-
-        let sphere = SourceRegion.spherical(radius: 1...3, azimuth: -180...180, elevation: -90...90)
-        let pole = sphere.point(u: 0.5, v: 0.5, w: 1)
-        try require(abs(Double(pole.y) - pow(14, 1.0 / 3.0)) < 1e-6 && abs(pole.z) < 1e-6, "Sphere volume and pole")
-
-        let front = sphere.point(u: 0.5, v: 0, w: 0.5)
-        try require(abs(front.x) < 1e-6 && abs(front.y) < 1e-6 && abs(front.z + 1) < 1e-6, "Apple -Z forward")
-        try require(distance(sphere.point(u: 0, v: 0, w: 0.5), sphere.point(u: 1, v: 0, w: 0.5)) < 1e-6, "Azimuth seam")
-
         // Verify overheadArc passes smoothly through front -> overhead -> back.
         let arcBase = AVAudio3DPoint(x: 0, y: 0, z: -1)
         let arcQuarter = EmitterMotion.overheadArc(periodSeconds: 4).position(base: arcBase, time: 1)
@@ -37,18 +20,19 @@ import NoiseDSP
 
         try require(SoundScene.outputGainDB == 0, "Output peak limiter must stay at neutral 0 dB pre-gain")
 
+        let grid: [Double] = [0.0, 0.5, 1.0]
         for scene in SoundScene.allCases {
-            for controls in [SceneControls(primary: 0, secondary: 0, tertiary: 0),
-                             SceneControls(primary: 0.5, secondary: 0.5, tertiary: 0.5),
-                             SceneControls(primary: 1, secondary: 1, tertiary: 1)] {
-                let emitters = scene.emitters(controls: controls)
-                try require(emitters.count == 12, "\(scene.name) must compile 12 bounded emitters")
-                try require(emitters.allSatisfy {
-                    $0.level > 0 && $0.position.x.isFinite && $0.position.y.isFinite && $0.position.z.isFinite &&
-                    $0.generator.presentationDB >= -60 && $0.generator.presentationDB <= 24
-                }, "Valid emitter configuration for \(scene.name)")
-                try require(emitters.allSatisfy { $0.generator.excitation <= 2 },
-                            "\(scene.name) must stay 100% procedural")
+            for p in grid {
+                for s in grid {
+                    for t in grid {
+                        let emitters = scene.emitters(controls: SceneControls(primary: p, secondary: s, tertiary: t))
+                        try require(emitters.count == Int(STILL_SCENE_EMITTERS), "\(scene.name) must compile 12 bounded emitters")
+                        try require(emitters.allSatisfy {
+                            $0.position.x.isFinite && $0.position.y.isFinite && $0.position.z.isFinite &&
+                            $0.reverbBlend.isFinite && $0.reverbBlend >= 0 && $0.reverbBlend <= 1
+                        }, "Valid emitter configuration for \(scene.name) at (\(p),\(s),\(t))")
+                    }
+                }
             }
         }
 
@@ -69,24 +53,22 @@ import NoiseDSP
         try require(cabinCozy[8].position.y > 0.45 && distance(cabinCozy[4].position, origin) > 2.0,
                     "Cabin must keep roof rain overhead and distant weather outside the walls")
 
-        print("PASS geometry, overheadArc, procedural recipes, Veil elevation decoupling and Cabin enclosure")
+        print("PASS geometry (all 8 scenes × 27 slider states), overheadArc, Veil elevation decoupling and Cabin enclosure")
     }
 
     @MainActor static func checkLiveKnobMorphingAndMotion() throws {
-        // Dragging either knob must never dip to silence (only presentationDB / geometry / motion speed change).
+        // Dragging sliders must never dip to silence.
         for scene in SoundScene.allCases {
             let model = AudioModel()
             model.preferences = ScenePreferences(scene: scene)
-            try model.startOffline(sampleRate: 48000, product: true)
+            try model.startOffline(sampleRate: 48000)
             for _ in 0..<24 { _ = try model.renderOffline() } // settle startup ramp
 
             let beforePos = model.spatialDisplay.positions
             model.preferences.activeControls = SceneControls(primary: 0.9, secondary: 0.85, tertiary: 0.8)
-            // Verify smooth repositioning (no instantaneous jump on knob change).
             try require(zip(beforePos, model.spatialDisplay.positions).allSatisfy { distance($0, $1) < 1e-6 },
                         "Knob adjustment must ease positions smoothly")
 
-            // Render 0.4 s across the live morph: every 21 ms block must stay audible (no 240 ms dip-to-zero).
             for _ in 0..<20 {
                 let buffer = try model.renderOffline()
                 var energy = 0.0
@@ -109,7 +91,7 @@ import NoiseDSP
             scene: .veil,
             controls: [.veil: SceneControls(primary: 0.5, secondary: 0.0)]
         )
-        try model.startOffline(sampleRate: 48000, product: true)
+        try model.startOffline(sampleRate: 48000)
         let stillStart = model.spatialDisplay.positions
         for _ in 0..<48 { _ = try model.renderOffline() }
         let stillEnd = model.spatialDisplay.positions
@@ -123,11 +105,11 @@ import NoiseDSP
         try require(maxMove > 0.08, "Veil Drift=1 must move emitters continuously (moved \(maxMove))")
         model.finishOffline()
 
-        // Verify Cabin's Weather slider measurably adds overhead rain/weather presence.
+        // Verify Cabin's Downpour slider measurably adds overhead rain/weather presence.
         func cabinWeatherPower(weather: Double) throws -> Double {
             let m = AudioModel()
             m.preferences = ScenePreferences(scene: .cabin, controls: [.cabin: SceneControls(primary: weather, secondary: 0.5)])
-            try m.startOffline(sampleRate: 48000, product: true)
+            try m.startOffline(sampleRate: 48000)
             defer { m.finishOffline() }
             var total = 0.0, high = 0.0, prev = 0.0
             for block in 0..<120 {
@@ -146,46 +128,8 @@ import NoiseDSP
         let calmTilt = try cabinWeatherPower(weather: 0.0)
         let rainTilt = try cabinWeatherPower(weather: 1.0)
         try require(rainTilt > calmTilt + 1.5,
-                    "Cabin Weather=1 must add measurable overhead rain sheen over Calm (calm=\(calmTilt) dB, rain=\(rainTilt) dB)")
-        print("PASS click-free live knob morphing, Veil Still↔Swirl, and Cabin Weather sheen (\(calmTilt) → \(rainTilt) dB)")
-    }
-
-    @MainActor static func checkVariableEmitters() throws {
-        var low = NoiseLayer(); low.exponent = 2.0; low.lowHz = 30; low.highHz = 400; low.loudnessMode = 1
-        var high = NoiseLayer(); high.exponent = 0.0; high.lowHz = 800; high.highHz = 12000; high.loudnessMode = 1
-        let fiveEmitters = LayerRecipe(
-            generator: low,
-            region: .cylindrical(radius: 1.2...1.2, azimuth: -180...180, height: -0.4 ... -0.2),
-            emitterCount: 2,
-            level: 0.5,
-            motion: { idx in .orbit(periodSeconds: 20, phaseOffset: Double(idx) * .pi) }
-        ).compile() + LayerRecipe(
-            generator: high,
-            region: .spherical(radius: 1.5...1.5, azimuth: -180...180, elevation: 25...60),
-            emitterCount: 3,
-            level: 0.4,
-            stratificationShift: 1,
-            motion: { idx in .wander(periodSeconds: 14, amplitude: 0.15, phaseOffset: Double(idx)) }
-        ).compile()
-
-        let model = AudioModel()
-        try model.startOffline(sampleRate: 48000, product: true)
-        model.applyCustomEmitters(fiveEmitters)
-        try require(model.spatialDisplay.positions.count == 5, "Active positions track active emitter count")
-        var power = 0.0
-        for _ in 0..<48 {
-            let buffer = try model.renderOffline()
-            for ch in 0..<2 {
-                for f in 0..<Int(buffer.frameLength) {
-                    let v = buffer.floatChannelData![ch][f]
-                    try require(v.isFinite && abs(v) < 0.9, "Variable-emitter output finite and bounded")
-                    power += Double(v) * Double(v)
-                }
-            }
-        }
-        try require(power > 0.0001, "Reduced emitter scene must remain audible")
-        model.finishOffline()
-        print("PASS variable emitter pool (12→5) without graph crash")
+                    "Cabin Downpour=1 must add measurable overhead rain sheen over Mist (mist=\(calmTilt) dB, heavy=\(rainTilt) dB)")
+        print("PASS click-free live knob morphing, Veil Still↔Swirl, and Cabin Downpour sheen (\(calmTilt) → \(rainTilt) dB)")
     }
 
     @MainActor static func checkAudio() throws {
@@ -194,10 +138,10 @@ import NoiseDSP
         for rate in [44100.0, 48000, 96000] {
             let model = AudioModel()
             model.preferences = ScenePreferences()
-            try model.startOffline(sampleRate: rate, product: true)
+            try model.startOffline(sampleRate: rate)
             try require(model.automaticRenderingConfigured, "Retain Apple Auto point renderer")
-            try require(model.spatialOutputGain == 0.5 && model.productBoostDB == nil,
-                        "Retain environment attenuation and neutral output limiter")
+            try require(model.spatialOutputGain == 0.5 && model.hasOutputLimiter && model.hasNoOutputEQ,
+                        "Retain environment attenuation, PeakLimiter, and no output EQ")
             for scene in SoundScene.allCases {
                 for controls in [SceneControls(primary: 0, secondary: 0, tertiary: 0),
                                  SceneControls(primary: 0.5, secondary: 0.5, tertiary: 0.5),
@@ -213,7 +157,6 @@ import NoiseDSP
                     for _ in 0..<Int(rate * 4 / 1024) {
                         let buffer = try model.renderOffline()
                         for (a, b) in zip(prior, model.spatialDisplay.positions) {
-                            // At 44.1 kHz (dt=23.2 ms, tau=0.35 s), a 3.32 m chord steps ~0.213 m smoothly.
                             try require(distance(a, b) < 0.25, "Bounded smooth repositioning")
                         }
                         prior = model.spatialDisplay.positions
@@ -239,19 +182,19 @@ import NoiseDSP
             }
             model.finishOffline()
         }
-        print("PASS all 8 v3 scenes across all 3-slider extremes and pause at 44.1/48/96 kHz; peak \(peak), wall \(ProcessInfo.processInfo.systemUptime - started)s")
+        print("PASS all 8 v3 scenes across slider extremes and pause at 44.1/48/96 kHz; peak \(peak), wall \(ProcessInfo.processInfo.systemUptime - started)s")
     }
 
     @MainActor static func checkTimer() throws {
         let model = AudioModel()
         model.preferences = ScenePreferences(timer: 1)
-        try model.startOffline(sampleRate: 48000, product: true)
+        try model.startOffline(sampleRate: 48000)
         for _ in 0..<2672 { _ = try model.renderOffline() }
         model.preferences.scene = .cabin
         model.preferences.activeControls = SceneControls(primary: 0.8, secondary: 0.9)
         model.outputRouteChanged()
         try require(!model.playing, "Route change must pause")
-        try model.startOffline(sampleRate: 44100, product: true)
+        try model.startOffline(sampleRate: 44100)
         for _ in 0..<216 { _ = try model.renderOffline() }
         let end = try model.renderOffline()
         for channel in 0..<2 {
@@ -267,16 +210,16 @@ import NoiseDSP
     @MainActor static func checkPendingTimer() throws {
         let model = AudioModel()
         model.preferences = ScenePreferences(timer: 15)
-        try model.startOffline(sampleRate: 48000, product: true)
+        try model.startOffline(sampleRate: 48000)
         for _ in 0..<100 { _ = try model.renderOffline() }
         model.pause(immediate: true)
         model.setTimer(30)
         model.preferences.scene = .rain
         model.outputRouteChanged()
-        try model.startOffline(sampleRate: 44100, product: true)
+        try model.startOffline(sampleRate: 44100)
         _ = try model.renderOffline()
         model.outputRouteChanged()
-        try model.startOffline(sampleRate: 48000, product: true)
+        try model.startOffline(sampleRate: 48000)
         var energy = 0.0
         for block in 0..<Int(905 * 48000 / 1024) {
             let buffer = try model.renderOffline()
@@ -306,18 +249,28 @@ import NoiseDSP
         }
         do {
             for key in keys { defaults.removeObject(forKey: key) }
-            var legacy = ListeningSettings(); legacy.volume = 0; legacy.color = 2; legacy.timer = 30
-            let original = try JSONEncoder().encode(legacy)
-            let product = try JSONEncoder().encode(ProductPreferences(preset: .brown, movement: .swirl, warmth: 6, timer: 15))
+            let original = Data("{\"volume\":0,\"color\":2,\"timer\":30}".utf8)
+            let product = Data("{\"preset\":\"brown\",\"movement\":\"swirl\",\"warmth\":6,\"timer\":15}".utf8)
             let v1 = Data("{\"scene\":\"beach\",\"immersive\":true,\"timer\":60}".utf8)
-            defaults.set(original, forKey: "still.settings")
-            defaults.set(product, forKey: "still.product.v1")
-            defaults.set(v1, forKey: ScenePreferences.legacySceneKey)
 
+            // Tier 3 fallback: still.settings only
+            defaults.set(original, forKey: "still.settings")
+            let fromSettings = AudioModel()
+            try require(!fromSettings.playing && fromSettings.preferences.scene == .veil && fromSettings.preferences.timer == 30 && fromSettings.remaining == 1800,
+                        "Migrate timer=30 from still.settings without autoplay")
+
+            // Tier 2 fallback: still.product.v1 overrides still.settings
+            defaults.set(product, forKey: "still.product.v1")
+            let fromProduct = AudioModel()
+            try require(!fromProduct.playing && fromProduct.preferences.scene == .veil && fromProduct.preferences.timer == 15 && fromProduct.remaining == 900,
+                        "Migrate timer=15 from still.product.v1 without autoplay")
+
+            // Tier 1 fallback: still.scenes.v1 overrides both older blobs
+            defaults.set(v1, forKey: ScenePreferences.legacySceneKey)
             let model = AudioModel()
             try require(!model.playing && model.preferences.scene == .veil, "Veil paused fresh-install default")
-            try require(model.preferences.timer == 60 && model.settings.volume == 0.7,
-                        "Copy only supported timer from v1 without copying legacy gain/EQ")
+            try require(model.preferences.timer == 60 && model.remaining == 3600,
+                        "Migrate timer=60 from still.scenes.v1 with remaining initialized")
 
             // Per-scene 3-slider memory stays independent across switches.
             model.preferences.activeControls = SceneControls(primary: 0.2, secondary: 0.8, tertiary: 0.35)
@@ -332,7 +285,8 @@ import NoiseDSP
             model.preferences.scene = .rain
             model.setTimer(30)
             let restored = AudioModel()
-            try require(restored.preferences.scene == .rain && restored.preferences.timer == 30 && !restored.playing,
+            try require(restored.preferences.scene == .rain && restored.preferences.timer == 30 &&
+                        restored.remaining == 1800 && !restored.playing,
                         "Restore scene and timer without autoplay")
             try require(abs(restored.preferences.controls(for: .cabin).primary - 0.9) < 1e-9 &&
                         abs(restored.preferences.controls(for: .cabin).tertiary - 0.75) < 1e-9,
@@ -342,7 +296,7 @@ import NoiseDSP
             try require(ScenePreferences.load().scene == .veil && ScenePreferences.load().timer == 0,
                         "Invalid scene data falls back safely")
 
-            // Verify legacy 2-slider JSON (without `tertiary`) & removed scene `"ember"` upgrade gracefully!
+            // Verify legacy 2-slider JSON (without `tertiary`) & removed scene `"ember"` upgrade gracefully.
             defaults.set(
                 Data("{\"scene\":\"ember\",\"timer\":60,\"headTracking\":false,\"controlsByScene\":{\"cabin\":{\"primary\":0.75,\"secondary\":0.25}}}".utf8),
                 forKey: ScenePreferences.key
@@ -355,7 +309,6 @@ import NoiseDSP
 
             try checkGeometry()
             try checkLiveKnobMorphingAndMotion()
-            try checkVariableEmitters()
             try checkAudio()
             try checkTimer()
             try checkPendingTimer()
@@ -364,7 +317,7 @@ import NoiseDSP
                         defaults.data(forKey: "still.product.v1") == product &&
                         defaults.data(forKey: ScenePreferences.legacySceneKey) == v1,
                         "All scene interactions must preserve legacy UserDefaults bytes")
-            print("PASS preference migration, per-scene knob persistence, legacy byte preservation and no autoplay")
+            print("PASS 3-tier preference migration, per-scene knob persistence, legacy byte preservation and no autoplay")
             return 0
         } catch {
             fputs("Product test failed: \(error.localizedDescription)\n", stderr)
